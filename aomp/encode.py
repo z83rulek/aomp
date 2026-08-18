@@ -26,6 +26,10 @@ def format_time(t):
     return f"{t:.9f}"
 
 
+def seg_input_file(cfg, idx):
+    return os.path.join(cfg.segments_dir, f"seg_{idx:06d}.y4m")
+
+
 def build_ffmpeg_cmd(cfg, seg):
     cmd = [cfg.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin"]
     if not cfg.strict:
@@ -36,69 +40,80 @@ def build_ffmpeg_cmd(cfg, seg):
     cmd += ["-frames:v", str(seg.frames), "-an", "-sn", "-dn"]
     if cfg.deinterlace:
         cmd += ["-vf", "yadif"]
-    cmd += ["-pix_fmt", cfg.pix_fmt, "-strict", "-1", "-f", "yuv4mpegpipe", "-"]
+    cmd += ["-pix_fmt", cfg.pix_fmt]
+    if cfg.file_input:
+        cmd += ["-strict", "-1", "-f", "yuv4mpegpipe", seg_input_file(cfg, seg.index)]
+    elif cfg.y4m_input:
+        cmd += ["-strict", "-1", "-f", "yuv4mpegpipe", "-"]
+    else:
+        cmd += ["-f", "rawvideo", "-"]
     return cmd
 
 
-def build_aomenc_cmd(cfg, out):
-    cmd = [cfg.aomenc, "--y4m", "-", "--ivf", "-o", out]
+def build_aomenc_cmd(cfg, out, idx):
+    cmd = [cfg.aomenc]
+    if cfg.file_input:
+        if cfg.aomenc_has_y4m_flag:
+            cmd += ["--y4m"]
+        src = seg_input_file(cfg, idx)
+    elif cfg.y4m_input:
+        if cfg.aomenc_has_y4m_flag:
+            cmd += ["--y4m"]
+        src = "-"
+    else:
+        chroma_flag = {"420": "--i420", "422": "--i422", "444": "--i444"}.get(
+            cfg.chroma, "--i420"
+        )
+        cmd += [
+            chroma_flag,
+            f"--width={cfg.width}",
+            f"--height={cfg.height}",
+            f"--fps={cfg.fps.numerator}/{cfg.fps.denominator}",
+        ]
+        if getattr(cfg, "bit_depth", 8) != 8:
+            cmd.append(f"--input-bit-depth={cfg.bit_depth}")
+        src = "-"
+    cmd += ["--ivf", "-o", out]
+    if getattr(cfg, "passes", 1) >= 2:
+        cmd.append(f"--fpf={os.path.join(cfg.segments_dir, f'seg_{idx:06d}.fpf')}")
     cmd += cfg.aomenc_args
     if not cfg.has_threads_arg and cfg.threads is not None:
         cmd.append(f"--threads={cfg.threads}")
+    cmd.append(src)
     return cmd
+
+
+def _wait_checked(cfg, procs):
+    while True:
+        if cfg.stop_event.is_set():
+            raise JobCancelled()
+        if all(p.poll() is not None for p in procs):
+            return [p.wait() for p in procs]
+        time.sleep(0.2)
 
 
 def encode_segment(cfg, seg, idx):
     tmp = os.path.join(cfg.segments_dir, f"seg_{idx:06d}.ivf.part")
     final = os.path.join(cfg.segments_dir, f"seg_{idx:06d}.ivf")
+    fpf = os.path.join(cfg.segments_dir, f"seg_{idx:06d}.fpf")
+    inp = seg_input_file(cfg, idx)
     log_ff = os.path.join(cfg.logs_dir, f"seg_{idx:06d}_ffmpeg.log")
     log_ao = os.path.join(cfg.logs_dir, f"seg_{idx:06d}_aomenc.log")
-    if os.path.exists(tmp):
-        os.remove(tmp)
+    for p in (tmp, fpf, inp):
+        if os.path.exists(p):
+            os.remove(p)
     t0 = time.time()
     try:
         fh = open(log_ff, "wb")
         ah = open(log_ao, "wb")
     except OSError as e:
-        return False, f"cannot open log files: {e}", 0, 0.0, None
-    p1 = p2 = None
+        return False, f"cannot open log files: {e}", 0, 0.0, None, None
     try:
-        p1 = subprocess.Popen(
-            build_ffmpeg_cmd(cfg, seg),
-            stdout=subprocess.PIPE,
-            stderr=fh,
-            start_new_session=True,
-        )
-    except OSError as e:
-        fh.close()
-        ah.close()
-        return False, f"cannot start ffmpeg: {e}", 0, time.time() - t0, None
-    try:
-        p2 = subprocess.Popen(
-            build_aomenc_cmd(cfg, tmp),
-            stdin=p1.stdout,
-            stdout=ah,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
-    except OSError as e:
-        kill_procs([p1])
-        fh.close()
-        ah.close()
-        return False, f"cannot start aomenc: {e}", 0, time.time() - t0, None
-    if p1.stdout:
-        p1.stdout.close()
-    try:
-        while True:
-            if cfg.stop_event.is_set():
-                raise JobCancelled()
-            if p1.poll() is not None and p2.poll() is not None:
-                break
-            time.sleep(0.2)
-        rc1 = p1.wait()
-        rc2 = p2.wait()
+        if cfg.file_input:
+            rc1, rc2 = _encode_file(cfg, seg, idx, tmp, inp, fh, ah)
+        else:
+            rc1, rc2 = _encode_pipe(cfg, seg, idx, tmp, fh, ah)
     except JobCancelled:
-        kill_procs([p1, p2])
         raise
     finally:
         fh.close()
@@ -109,13 +124,91 @@ def encode_segment(cfg, seg, idx):
             f"--- aomenc log ---\n{tail(log_ao)}\n"
             f"--- ffmpeg log ---\n{tail(log_ff)}"
         )
-        return False, err, 0, time.time() - t0, None
+        return False, err, 0, time.time() - t0, None, rc2
     if not os.path.exists(tmp) or os.path.getsize(tmp) == 0:
-        return False, "aomenc produced no output", 0, time.time() - t0, None
+        return False, "aomenc produced no output", 0, time.time() - t0, None, rc2
     os.replace(tmp, final)
+    if os.path.exists(inp):
+        os.remove(inp)
     size = os.path.getsize(final)
     sha = sha256_file(final)
-    return True, "", seg.frames, time.time() - t0, {"path": final, "size": size, "sha256": sha}
+    return True, "", seg.frames, time.time() - t0, {
+        "path": final, "size": size, "sha256": sha,
+    }, 0
+
+
+def _encode_pipe(cfg, seg, idx, tmp, fh, ah):
+    try:
+        p1 = subprocess.Popen(
+            build_ffmpeg_cmd(cfg, seg),
+            stdout=subprocess.PIPE,
+            stderr=fh,
+            start_new_session=True,
+        )
+    except OSError as e:
+        fh.write(f"cannot start ffmpeg: {e}".encode("utf-8", "replace"))
+        fh.flush()
+        return -1, -1
+    try:
+        p2 = subprocess.Popen(
+            build_aomenc_cmd(cfg, tmp, idx),
+            stdin=p1.stdout,
+            stdout=ah,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    except OSError as e:
+        kill_procs([p1])
+        ah.write(f"cannot start aomenc: {e}".encode("utf-8", "replace"))
+        ah.flush()
+        return -1, -1
+    if p1.stdout:
+        p1.stdout.close()
+    try:
+        rc1, rc2 = _wait_checked(cfg, [p1, p2])
+    except JobCancelled:
+        kill_procs([p1, p2])
+        raise
+    return rc1, rc2
+
+
+def _encode_file(cfg, seg, idx, tmp, inp, fh, ah):
+    try:
+        p1 = subprocess.Popen(
+            build_ffmpeg_cmd(cfg, seg),
+            stdout=subprocess.DEVNULL,
+            stderr=fh,
+            start_new_session=True,
+        )
+    except OSError as e:
+        fh.write(f"cannot start ffmpeg: {e}".encode("utf-8", "replace"))
+        fh.flush()
+        return -1, -1
+    try:
+        rc1 = _wait_checked(cfg, [p1])[0]
+    except JobCancelled:
+        kill_procs([p1])
+        raise
+    if rc1 != 0:
+        return rc1, 0
+    try:
+        p2 = subprocess.Popen(
+            build_aomenc_cmd(cfg, tmp, idx),
+            stdin=subprocess.DEVNULL,
+            stdout=ah,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    except OSError as e:
+        ah.write(f"cannot start aomenc: {e}".encode("utf-8", "replace"))
+        ah.flush()
+        return rc1, -1
+    try:
+        rc2 = _wait_checked(cfg, [p2])[0]
+    except JobCancelled:
+        kill_procs([p2])
+        raise
+    return rc1, rc2
 
 
 class JobManager:
@@ -164,7 +257,7 @@ class JobManager:
             if idx is None:
                 return
             try:
-                ok, err, frames, secs, result = encode_segment(self.cfg, self.plan[idx], idx)
+                ok, err, frames, secs, result, rc = encode_segment(self.cfg, self.plan[idx], idx)
             except JobCancelled:
                 with self.lock:
                     self.manifest["segments"][idx]["status"] = "pending"
@@ -203,6 +296,7 @@ class JobManager:
                     else:
                         s["status"] = "failed"
                         s["error"] = err
+                        s["exit_code"] = rc
                         self.stats["failed"] += 1
                 self.cfg.save_manifest()
 

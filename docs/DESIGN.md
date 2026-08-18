@@ -40,24 +40,28 @@ util.py       共用工具（subprocess、sha256、kill、atomic write）
 
 ## 2. 關鍵設計決策
 
-### 2.1 Pipeline：FFmpeg pipe → aomenc（不產生 intermediate raw file）
+### 2.1 Pipeline：FFmpeg pipe → aomenc（預設不產生 intermediate raw file）
 
 評估過三種方案：
 
 | 方案 | 缺點 | 結論 |
 |---|---|---|
-| A. 先切出 intermediate segment 檔（Y4M/raw） | 1080p 約 60 MB/s，2 小時影片的暫存檔非常大；disk I/O 成為瓶頸 | 捨棄 |
-| B. **FFmpeg pipe → aomenc** | 無 | **採用**：無中間 raw 檔；resume 用「IVF 存在 + size + SHA-256」判斷；失敗只需重跑單一 segment |
+| A. 先切出 intermediate segment 檔（Y4M/raw） | 1080p 約 60 MB/s，2 小時影片的暫存檔非常大；disk I/O 成為瓶頸 | 預設捨棄 |
+| B. **FFmpeg pipe → aomenc** | 部分 aomenc build 的 good 模式吃 stdin 會當機 | **預設採用**：無中間 raw 檔；resume 用「IVF 存在 + size + SHA-256」判斷；失敗只需重跑單一 segment |
 | C. 直接餵 MKV segment 給 aomenc | aomenc 不吃 MKV（只吃 Y4M/raw） | 不可行 |
 
-每個 segment 的實際命令：
+每個 segment 的預設命令（Y4M pipe 版）：
 
 ```
 ffmpeg -hide_banner -loglevel error -nostdin
        -ss <start_time> -i INPUT -frames:v <N> -an -sn -dn
        [-vf yadif] -pix_fmt <fmt> -strict -1 -f yuv4mpegpipe -
-       | aomenc --y4m - --ivf -o seg_XXXXXX.ivf.part <user args> [--threads=N]
+       | aomenc [--y4m] - --ivf -o seg_XXXXXX.ivf.part <user args> [--threads=N]
 ```
+
+**`--aomenc-input file` 模式**：對「good 模式吃 stdin 會當機」的 build，改為先寫
+暫存 `.y4m` 檔再餵給 aomenc（見 §4）。工具會自動偵測這類 crash 並 fallback（見 §4），
+因此一般使用者不需要手動指定。
 
 ### 2.2 Frame-accurate 切割
 
@@ -155,31 +159,55 @@ ffmpeg -hide_banner -loglevel error -nostdin
 | `--strict-seek` | frame 數精確 |
 | 30 segments × 8 workers 壓力 | 150/150 frame 精確，無 race |
 | `--check-env` / `--help` | 正常 |
-| 參數驗證（`-o`、multi-pass、positional） | 明確拒絕（exit 2） |
+| 參數驗證（`-o`、3-pass、positional） | 明確拒絕（exit 2） |
 | aomenc-args quoting（含空格/等號/短參數） | 正確傳遞 |
+| 2-pass + 短參數（`-w/-h/-t/-b/-p`）+ `--webm` 剝除 | 288/288 frame |
+| raw 輸入模式（`AOMP_STUB_NO_Y4M=1`） | 288/288 frame、AV1、audio 保留 |
+| y4m 嗅探（`--aomenc-input y4m`） | 288/288 frame |
+| file 輸入模式（`--aomenc-input file`） | 288/288 frame、暫存 .y4m 事後刪除 |
 | 輸出目錄不存在 | 明確錯誤（exit 2） |
 
 另外以真實驗證：`-ss` + `-frames:v` 精確取段（240 frame 切成 80/80/80）、
 IVF concat → MKV 後 24fps 正確判讀、AAC 48kHz 完整保留、yuvj→yuv420p range 轉換正確
-（128→126，無色偏）。
+（128→126，無色偏）。**真實 Windows aomenc v3.14.1** 以使用者實際命令參數
+（good 模式 + 2-pass + 短參數 + `--webm`）端到端通過：300/300 frame、全驗證項目 ok，
+且驗證了「stdin+good 會當機 → 自動 fallback 到 file 模式」的路徑。
 
 ---
 
 ## 4. 對 aomenc CLI 的依賴（不可離線驗證的部分）
 
-工具硬編碼使用的 aomenc 介面只有以下穩定選項，其餘全部原樣透傳：
+工具對 aomenc CLI 的依賴分幾種輸入模式，啟動時以 `aomenc --help` 執行時期偵測，
+並由 `--aomenc-input`（預設 `auto`）決定：
 
-| 選項 | 用途 |
-|---|---|
-| `--y4m` | 告訴 aomenc 從 stdin 讀 Y4M |
-| `-`（positional） | stdin 為輸入 |
-| `--ivf` | 輸出 IVF（預設可能是 webm） |
-| `-o FILE` | 輸出檔路徑 |
-| `--threads=N` | 自動注入（使用者指定則不注入） |
+| 模式 | 使用的 aomenc 選項 | ffmpeg 餵入格式 |
+|---|---|---|
+| Y4M pipe | `--y4m`（僅當 build 支援）、`--ivf`、`-o FILE`、`--threads=N` | `-f yuv4mpegpipe -` |
+| Raw pipe（無 `--y4m` 的 build） | `--i420/--i422/--i444`、`--width`、`--height`、`--fps=N/D`、`[--input-bit-depth=D]`、`--ivf`、`-o FILE`、`--threads=N` | `-f rawvideo -` |
+| File（`--aomenc-input file`） | `--y4m`（僅當 build 支援；否則靠副檔名偵測）、`--ivf`、`-o FILE`、`--threads=N` | 暫存 `.y4m` 檔（encode 後刪除） |
+
+其餘使用者參數全部原樣透傳；短參數（`-w/-h/-t/-b/-p` 等）的值會被正確保留，
+`--webm` 自動剝除並警告。2-pass（`--passes=2`/`-p 2`）時工具會為每個 segment 注入
+獨立的 `--fpf=<seg>.fpf`，避免平行執行時 pass 統計檔互相碰撞。
+
+### 真實 Windows aomenc v3.14.1 的行為（開發機實測）
+
+- **沒有 `--y4m` flag**，但會自動嗅探 stdin 的 `YUV4MPEG2` magic → Y4M pipe 照樣可用；
+  工具預設對這類 build 走 raw 模式（安全選擇）。
+- **good-quality 模式（預設）+ stdin 輸入 → 必 crash**（access violation、
+  輸出損壞）；**改用檔案輸入則完全正常**。已驗證使用者的日常命令
+  （`aomenc ... -b 10 -p 2 --webm -o out.webm input.y4m`，good 模式）可正常執行。
+  → 工具的解法：偵測到 segment 以 crash exit code 失敗時，**自動 fallback 到
+  `file` 模式**重試失敗的 segment（也可手動 `--aomenc-input file` 避免先當一輪）。
+- 該 build 對**極短影片**（約 <50 frames）即使檔案輸入也可能在 good 模式 crash——
+  與工具無關（直接跑 aomenc 一樣），segment 夠長就不會遇到。
+- `--rt` 模式 + stdin 正常。
+- raw / y4m-sniffing / file 三種輸入模式的端到端正確性另以 stub
+  （`AOMP_STUB_NO_Y4M=1`）覆蓋測試。
 
 被拒絕/限制的使用者參數（避免衝突）：`-o`、`--output-file`、`--y4m`、`--ivf`、
-`--obu`、`--limit`、`--pass`/`--passes`（multi-pass 不支援，`--passes=1` 除外）、
-`--fpf`、`--webm`、`--input-bit-depth`、非 `-` 開頭的 positional token。
+`--obu`、`--limit`、`--pass`、`--fpf`、`--input-bit-depth`、非 `-` 開頭的
+positional token（但 `-w/-h/-t/-b/-p` 等短參數的值除外）。`--passes=3` 不支援。
 
 開發機（Windows）無真實 aomenc 二進位，故上述介面假設以 aomenc 官方 CLI 文件為準；
 部署後請先在目標機執行 `aomp --check-env` 確認版本。
@@ -188,12 +216,15 @@ IVF concat → MKV 後 24fps 正確判讀、AAC 48kHz 完整保留、yuvj→yuv4
 
 ## 5. 已知限制
 
-- multi-pass 不支援（平行模式下 pass-file 會互相碰撞，明確拒絕）。
+- **2-pass**：`--passes=2` 支援，但每個 segment 各自跑 2-pass（位元率分配以 segment
+  為單位，與整片 2-pass 略有差異）；3-pass 不支援。
 - 輸入含多個 video stream 時只編第一個，其餘 video 捨棄。
 - VFR 預設拒絕；`--allow-cfr-convert` 會將影片 re-time 為平均 frame rate
   （duration 略變，frame 數不變）。
 - interlaced 一律自動 yadif，無保留交錯模式。
 - WebM 輸出要求音訊為 WebM 相容 codec（Opus/Vorbis），因音訊只 stream copy。
+- `--aomenc-input file` 會產生等於各 segment 原始大小的暫存 `.y4m` 檔（成功後刪除）；
+  這是為了相容「good 模式吃 stdin 會當機」的 aomenc build。
 - `--fast-count` 信任 container 的 frame 數並停用 VFR 偵測，僅適用於確定為 CFR 的檔案。
 - workdir 一次只能被一個執行例使用（無 lock 檔；並發執行同一 workdir 未定義行為）。
 - attachments（內嵌字型）不保留。

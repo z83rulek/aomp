@@ -55,7 +55,11 @@ def kill_procs(procs):
             if os.name == "posix":
                 os.killpg(os.getpgid(p.pid), signal.SIGKILL)
             else:
-                p.kill()
+                subprocess.run(
+                    ["taskkill", "/PID", str(p.pid), "/T", "/F"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
         except (ProcessLookupError, PermissionError, OSError):
             pass
 
@@ -84,3 +88,18 @@ def human_duration(sec):
     sec = max(0, int(sec))
     h, m, s = sec // 3600, (sec % 3600) // 60, sec % 60
     return f"{h:02d}:{m:02d}:{s:02d}"
+
+
+def aomenc_supports_y4m(aomenc):
+    """Probe whether this aomenc build accepts --y4m input.
+
+    Some builds (e.g. some Windows aomenc) only accept raw planar input
+    (--i420/--i422/--i444 with --width/--height/--fps). Assume y4m support on
+    probe failure so the common Linux builds keep the current behaviour.
+    """
+    try:
+        rc, out, err = run_capture([aomenc, "--help"])
+    except OSError:
+        return True
+    text = (out or b"") + (err or b"")
+    return b"--y4m" in text

@@ -29,6 +29,8 @@ def args_hash(encode_cfg):
             "pix_fmt": encode_cfg.get("pix_fmt"),
             "strict": encode_cfg.get("strict"),
             "deinterlace": encode_cfg.get("deinterlace"),
+            "y4m": encode_cfg.get("y4m"),
+            "passes": encode_cfg.get("passes"),
             "plan": encode_cfg.get("plan"),
         },
         sort_keys=True,

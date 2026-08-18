@@ -271,8 +271,29 @@ def test_args_validation(tmp):
               "--aomenc-args", "-o", inp])
     check("forbidden_o_rejected", r.returncode == 2, f"rc={r.returncode}")
     r = aomp(["--ffmpeg", FFMPEG, "--ffprobe", FFPROBE, "--aomenc", STUB,
-              "--aomenc-args", "--passes=2", inp])
-    check("multipass_rejected", r.returncode == 2, f"rc={r.returncode}")
+              "--aomenc-args", "--passes=3", inp])
+    check("threepass_rejected", r.returncode == 2, f"rc={r.returncode}")
+
+
+def test_twopass_shortopts(tmp):
+    """2-pass plus short options (-b/-p/-t/-w/-h) must be accepted and work."""
+    inp = os.path.join(tmp, "in13.mkv")
+    make_input(inp)
+    out = os.path.join(tmp, "out13.mkv")
+    r = aomp(["--ffmpeg", FFMPEG, "--ffprobe", FFPROBE, "--aomenc", STUB,
+              "-o", out, "--segment-frames", "96",
+              "--aomenc-args",
+              "-w 320 -h 180 -t 2 -b 8 -p 2 --cpu-used=8 --end-usage=q --cq-level=40 "
+              "--lag-in-frames=32 --enable-fwd-kf=1 --quant-b-adapt=1 "
+              "--webm",
+              inp])
+    check("twopass_rc", r.returncode == 0, r.stderr[-1500:])
+    check("twopass_webm_warn", "ignoring it" in r.stderr or "ignoring it" in r.stdout,
+          r.stderr[-300:] + r.stdout[-300:])
+    if r.returncode == 0:
+        frames = probe(out).splitlines()
+        check("twopass_frames", "nb_read_frames=288" in "\n".join(frames),
+              "\n".join(frames))
 
 
 def test_input_change_invalidates(tmp):
@@ -351,6 +372,60 @@ def test_aomenc_args_passthrough(tmp):
     check("args_passthrough_rc", r.returncode == 0, r.stderr[-1500:])
 
 
+def test_raw_input_mode(tmp):
+    """aomenc builds without --y4m must fall back to raw planar input."""
+    inp = os.path.join(tmp, "in11.mkv")
+    make_input(inp)
+    out = os.path.join(tmp, "out11.mkv")
+    r = aomp(["--ffmpeg", FFMPEG, "--ffprobe", FFPROBE, "--aomenc", STUB,
+              "-o", out, "--segment-frames", "96", inp],
+             extra_env={"AOMP_STUB_NO_Y4M": "1"})
+    check("raw_mode_rc", r.returncode == 0, r.stderr[-1500:])
+    if r.returncode == 0:
+        frames = probe(out).splitlines()
+        check("raw_mode_frames", "nb_read_frames=288" in "\n".join(frames),
+              "\n".join(frames))
+        check("raw_mode_codec", "codec_name=av1" in "\n".join(frames))
+        audio = probe(out, "a:0").splitlines()
+        check("raw_mode_audio", "sample_rate=48000" in "\n".join(audio))
+
+
+def test_forced_y4m_sniffing(tmp):
+    """--aomenc-input y4m must pipe Y4M (no --y4m flag) on sniffing builds."""
+    inp = os.path.join(tmp, "in12.mkv")
+    make_input(inp)
+    out = os.path.join(tmp, "out12.mkv")
+    r = aomp(["--ffmpeg", FFMPEG, "--ffprobe", FFPROBE, "--aomenc", STUB,
+              "-o", out, "--segment-frames", "96",
+              "--aomenc-input", "y4m", inp],
+             extra_env={"AOMP_STUB_NO_Y4M": "1"})
+    check("y4m_sniff_rc", r.returncode == 0, r.stderr[-1500:])
+    if r.returncode == 0:
+        frames = probe(out).splitlines()
+        check("y4m_sniff_frames", "nb_read_frames=288" in "\n".join(frames),
+              "\n".join(frames))
+        check("y4m_sniff_codec", "codec_name=av1" in "\n".join(frames))
+
+
+def test_file_input_mode(tmp):
+    """--aomenc-input file writes per-segment Y4M temp files and passes filenames."""
+    inp = os.path.join(tmp, "in14.mkv")
+    make_input(inp)
+    out = os.path.join(tmp, "out14.mkv")
+    r = aomp(["--ffmpeg", FFMPEG, "--ffprobe", FFPROBE, "--aomenc", STUB,
+              "-o", out, "--segment-frames", "96", "--keep-temp",
+              "--aomenc-input", "file", inp])
+    check("file_mode_rc", r.returncode == 0, r.stderr[-1500:])
+    if r.returncode == 0:
+        frames = probe(out).splitlines()
+        check("file_mode_frames", "nb_read_frames=288" in "\n".join(frames),
+              "\n".join(frames))
+    work = os.path.splitext(out)[0] + ".work"
+    leftover = [f for f in os.listdir(os.path.join(work, "segments"))
+                if f.endswith(".y4m")]
+    check("file_mode_cleans_y4m", leftover == [], str(leftover))
+
+
 def main():
     global STUB
     tmp = tempfile.mkdtemp(prefix="aomp_test_")
@@ -362,7 +437,8 @@ def main():
         test_resume_skips_done, test_failure_then_resume, test_keep_temp,
         test_check_env, test_help, test_args_validation,
         test_input_change_invalidates, test_vfr_rejected_and_convert,
-        test_sar_preserved, test_aomenc_args_passthrough,
+        test_sar_preserved, test_aomenc_args_passthrough, test_raw_input_mode,
+        test_forced_y4m_sniffing, test_twopass_shortopts, test_file_input_mode,
     ]
     t0 = time.time()
     for t in tests:

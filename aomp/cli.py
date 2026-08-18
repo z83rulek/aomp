@@ -15,7 +15,7 @@ from .media import MediaError, analyze_frames, count_frames, probe_input, resolv
 from .mux import MuxError, mux
 from .progress import Progress
 from .segment import plan_segments
-from .util import run_capture, sha256_file
+from .util import aomenc_supports_y4m, run_capture, sha256_file
 from .verify import verify_output
 
 _PRIMARIES = {
@@ -50,8 +50,9 @@ def parse_args(argv):
     i = 0
     while i < len(argv):
         t = argv[i]
-        if t in ("-a", "--aomenc-arg") and not t.startswith("-a=") and i + 1 < len(argv):
-            argv[i] = f"--aomenc-arg={argv[i + 1]}"
+        if t in ("-a", "--aomenc-arg", "--aomenc-args") and not t.startswith("-a=") \
+                and not t.startswith("--aomenc-args=") and i + 1 < len(argv):
+            argv[i] = f"{t}={argv[i + 1]}"
             del argv[i + 1]
         i += 1
     epilog = (
@@ -91,6 +92,13 @@ def parse_args(argv):
                    help="output container (default: mkv, or webm if output ends in .webm)")
     p.add_argument("--threads", type=int, default=None,
                    help="aomenc threads per worker (default: cpu_count // workers)")
+    p.add_argument("--aomenc-input", choices=("auto", "y4m", "raw", "file"), default="auto",
+                   help="how to feed video to aomenc: auto (default) uses --y4m when the "
+                        "build supports it, otherwise raw planar input; y4m forces the Y4M "
+                        "pipe (relying on stdin auto-detection when --y4m is unavailable); "
+                        "raw forces raw planar input; file writes each segment to a temp "
+                        "Y4M file (needed by builds that crash when reading from stdin, "
+                        "e.g. good-quality mode of some Windows aomenc)")
     p.add_argument("--strict-seek", action="store_true",
                    help="decode from the start for each segment (slower, maximal seek accuracy)")
     p.add_argument("--keep-temp", action="store_true",
@@ -129,51 +137,99 @@ def which_or(name, explicit):
     return os.path.abspath(w)
 
 
+VALUE_TAKING_LONG = {
+    "--cfg", "--codec", "--passes", "--pass", "--fpf", "--limit", "--skip",
+    "--psnr", "--q-hist", "--rate-hist", "--width", "--height",
+    "--forced_max_frame_width", "--forced_max_frame_height", "--fps",
+    "--threads", "--input-bit-depth", "--bit-depth", "--color-primaries",
+    "--transfer-characteristics", "--matrix-coefficients",
+    "--input-chroma-subsampling-x", "--input-chroma-subsampling-y",
+    "--two-pass-output", "--second-pass-log", "--fwd-kf-dist",
+    "--strict-level-conformance", "--sb-qp-sweep", "--dist-metric",
+    "--kf-max-pyr-height", "--gf-max-pyr-height", "--kf-max-dist",
+    "--target-bitrate", "--crf", "--cq-level", "--cpu-used", "--lag-in-frames",
+    "--arnr-maxframes", "--arnr-strength", "--quant-b-adapt", "--bias-pct",
+    "--tune", "--aq-mode", "--deltaq-mode", "--end-usage",
+    "--validate-hbd-input", "--enable-tx-size-search", "--loopfilter-control",
+    "--sharpness",
+}
+
+FLAG_SHORT = ("-D", "-q", "-v")
+
+
 def collect_aomenc_args(args):
-    out = []
+    toks = []
     for s in args.aomenc_args:
         try:
-            toks = __import__("shlex").split(s)
+            toks.extend(__import__("shlex").split(s))
         except ValueError as e:
             raise ConfigError(f"cannot parse --aomenc-args {s!r}: {e}")
-        out.extend(toks)
-    for a in args.aomenc_arg:
-        out.append(a)
+    toks.extend(args.aomenc_arg)
+
+    out = []
     has_threads = False
     bit_depth = None
-    for tok in out:
+    passes = 1
+    i = 0
+    n = len(toks)
+    while i < n:
+        tok = toks[i]
         if not tok.startswith("-"):
             raise ConfigError(
                 f"aomenc argument {tok!r} is not an option; only options are allowed "
                 "(e.g. --cpu-used=4)"
             )
         name = tok.split("=", 1)[0]
-        if name in ("-o", "--output-file", "--y4m", "--ivf", "--obu", "--limit",
-                    "--pass", "--fpf", "--webm"):
+        has_value = "=" in tok
+        value = tok.split("=", 1)[1] if has_value else None
+        next_is_value = False
+        if not has_value and i + 1 < n and not toks[i + 1].startswith("-"):
+            if len(name) == 2 and name not in FLAG_SHORT:
+                next_is_value = True
+            elif name in VALUE_TAKING_LONG:
+                next_is_value = True
+        if not has_value and next_is_value:
+            value = toks[i + 1]
+            has_value = True
+
+        if name in ("-o", "--output", "--output-file", "--y4m", "--ivf", "--obu",
+                    "--limit", "--pass", "--fpf"):
             raise ConfigError(
                 f"aomenc option {name!r} is managed by aomp and cannot be overridden"
             )
-        if name == "--passes":
-            value = tok.split("=", 1)[1] if "=" in tok else None
-            if value not in (None, "1"):
-                raise ConfigError(
-                    "multi-pass encoding (--passes=2) is not supported in parallel mode"
-                )
-        if name == "--threads":
-            has_threads = True
-        if name == "--bit-depth":
+        if name == "--webm":
+            print("warning: --webm is managed by aomp (use --container webm); ignoring it")
+            i += 1
+            continue
+        if name in ("--passes", "-p"):
             try:
-                bit_depth = int(tok.split("=", 1)[1])
-            except (IndexError, ValueError):
-                raise ConfigError("--bit-depth requires a value such as --bit-depth=10")
-            if bit_depth not in (8, 10, 12):
+                v = int(value) if has_value else 1
+            except (TypeError, ValueError):
+                raise ConfigError(f"aomenc option {name!r} needs a value like {name}=2")
+            if v not in (1, 2):
+                raise ConfigError("only 1 or 2 encoding passes are supported (got %s)" % v)
+            passes = v
+        if name in ("--threads", "-t"):
+            has_threads = True
+        if name in ("--bit-depth", "-b"):
+            try:
+                bd = int(value) if has_value else None
+            except (TypeError, ValueError):
+                raise ConfigError(f"aomenc option {name!r} needs a value like {name}=10")
+            if bd not in (8, 10, 12):
                 raise ConfigError("--bit-depth must be 8, 10 or 12")
+            bit_depth = bd
         if name == "--input-bit-depth":
             raise ConfigError(
                 "--input-bit-depth is not supported; aomp feeds Y4M and the bit depth "
                 "follows the source (override with --bit-depth)"
             )
-    return out, has_threads, bit_depth
+        out.append(tok)
+        i += 1
+        if next_is_value:
+            out.append(toks[i])
+            i += 1
+    return out, has_threads, bit_depth, passes
 
 
 def infer_color_args(media, existing):
@@ -240,6 +296,15 @@ def media_to_dict(m):
     }
 
 
+def _crash_like_failures(manifest):
+    for s in manifest["segments"]:
+        if s["status"] == "failed":
+            rc = s.get("exit_code")
+            if isinstance(rc, int) and (rc < 0 or rc >= 0xC0000000):
+                return True
+    return False
+
+
 def seg_to_dict(s):
     return {
         "index": s.index,
@@ -252,7 +317,8 @@ def seg_to_dict(s):
 
 
 def fresh_manifest(args, manifest_path, workdir, segments_dir, logs_dir, media, plan,
-                   aomenc_args, ahash, threads, pix_fmt, deinterlace):
+                   aomenc_args, ahash, threads, pix_fmt, deinterlace,
+                   y4m_input=True, file_input=False, passes=1):
     shutil.rmtree(workdir, ignore_errors=True)
     os.makedirs(segments_dir, exist_ok=True)
     os.makedirs(logs_dir, exist_ok=True)
@@ -274,6 +340,9 @@ def fresh_manifest(args, manifest_path, workdir, segments_dir, logs_dir, media, 
         "allow_cfr_convert": args.allow_cfr_convert,
         "infer_color": args.infer_color_metadata,
         "max_retries": args.max_retries,
+        "y4m": y4m_input,
+        "file_input": file_input,
+        "passes": passes,
     }
     m["segments"] = [
         {
@@ -401,10 +470,33 @@ def run(args):
     if frame_count <= 0:
         raise ConfigError("input has no decodable frames")
 
-    aomenc_args, has_threads, bit_depth = collect_aomenc_args(args)
+    aomenc_args, has_threads, bit_depth, passes = collect_aomenc_args(args)
     pix_fmt, depth, note = resolve_pix_fmt(media.pix_fmt, bit_depth)
     if note:
         print("warning: " + note)
+    chroma = pix_fmt[3:6] if len(pix_fmt) >= 6 else "420"
+    aomenc_has_y4m_flag = aomenc_supports_y4m(aomenc)
+    if args.aomenc_input == "file":
+        y4m_input = True
+        file_input = True
+        if not aomenc_has_y4m_flag:
+            print("warning: this aomenc build has no --y4m flag; writing .y4m temp files "
+                  "and relying on the build auto-detecting Y4M by file extension")
+    elif args.aomenc_input == "y4m":
+        y4m_input = True
+        file_input = False
+        if not aomenc_has_y4m_flag:
+            print("warning: this aomenc build has no --y4m flag; feeding Y4M via stdin "
+                  "(relies on the build auto-detecting the YUV4MPEG2 header)")
+    elif args.aomenc_input == "raw":
+        y4m_input = False
+        file_input = False
+    else:
+        y4m_input = aomenc_has_y4m_flag
+        file_input = False
+    if not y4m_input and not file_input:
+        print(f"warning: this aomenc build has no --y4m; feeding raw planar input "
+              f"({chroma}, {depth}-bit) instead")
 
     deinterlace = media.field_order not in ("progressive", "unknown", "undetermined")
     if deinterlace:
@@ -449,6 +541,9 @@ def run(args):
         "pix_fmt": pix_fmt,
         "strict": args.strict_seek,
         "deinterlace": deinterlace,
+        "y4m": y4m_input,
+        "file_input": file_input,
+        "passes": passes,
         "plan": [[s.start_frame, s.end_frame] for s in plan],
     }
     ahash = args_hash(encode_cfg)
@@ -459,8 +554,8 @@ def run(args):
         except (ValueError, OSError, KeyError) as e:
             print(f"warning: cannot read existing manifest ({e}); starting fresh")
             m = fresh_manifest(args, manifest_path, workdir, segments_dir, logs_dir,
-                               media, plan, aomenc_args, ahash, threads, pix_fmt,
-                               deinterlace)
+                media, plan, aomenc_args, ahash, threads, pix_fmt,
+                deinterlace, y4m_input, file_input, passes)
         else:
             if compatible(m, args.input, ahash, plan):
                 m = reconcile(manifest_path, m, segments_dir)
@@ -470,8 +565,8 @@ def run(args):
             else:
                 print("warning: input or configuration changed; restarting encoding")
                 m = fresh_manifest(args, manifest_path, workdir, segments_dir, logs_dir,
-                                   media, plan, aomenc_args, ahash, threads, pix_fmt,
-                                   deinterlace)
+                    media, plan, aomenc_args, ahash, threads, pix_fmt,
+                    deinterlace, y4m_input, file_input, passes)
     else:
         m = fresh_manifest(args, manifest_path, workdir, segments_dir, logs_dir,
                            media, plan, aomenc_args, ahash, threads, pix_fmt,
@@ -487,11 +582,17 @@ def run(args):
         strict=args.strict_seek,
         deinterlace=deinterlace,
         pix_fmt=pix_fmt,
+        y4m_input=y4m_input,
+        file_input=file_input,
+        aomenc_has_y4m_flag=aomenc_has_y4m_flag,
+        chroma=chroma,
+        bit_depth=depth,
         aomenc_args=aomenc_args,
         has_threads_arg=has_threads,
         threads=threads,
         max_retries=args.max_retries,
         workers=args.workers,
+        passes=passes,
         sar=media.sar,
         width=media.width,
         height=media.height,
@@ -505,6 +606,27 @@ def run(args):
     progress = Progress(enabled=not args.quiet)
     jm = JobManager(cfg, m, plan, progress)
     stats = jm.run()
+
+    if not file_input and _crash_like_failures(m):
+        print("warning: aomenc appears to crash when reading from stdin; "
+              "retrying with per-segment Y4M temp files (--aomenc-input file)",
+              file=sys.stderr)
+        file_input = True
+        y4m_input = True
+        for s in m["segments"]:
+            s["status"] = "pending"
+            s["error"] = ""
+            s["exit_code"] = None
+        encode_cfg["file_input"] = True
+        encode_cfg["y4m"] = True
+        m["encode"]["args_hash"] = args_hash(encode_cfg)
+        m["encode"]["y4m"] = True
+        m["encode"]["file_input"] = True
+        save(manifest_path, m)
+        cfg.file_input = True
+        cfg.y4m_input = True
+        jm = JobManager(cfg, m, plan, progress)
+        stats = jm.run()
 
     not_done = [s for s in m["segments"] if s["status"] != "done"]
     if not_done:

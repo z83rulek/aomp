@@ -1,242 +1,271 @@
-# aomp — parallel aomenc (AV1) video encoder
+# aomp — 平行 aomenc (AV1) 影片編碼工具
 
-`aomp` is a small, dependency-free command-line tool that encodes a video with
-`aomenc` in parallel:
+`aomp` 是一個輕量、零依賴的命令列工具，用 `aomenc` 平行編碼影片：
 
 ```
-input video
-   → frame-accurate segmentation (frame indices, not rough time cuts)
-   → N parallel ffmpeg | aomenc jobs (each writes an AV1 IVF segment)
-   → FFmpeg concat demuxer + stream copy (video is NEVER re-encoded)
-   → original audio / subtitles / chapters / metadata preserved
-   → final container + full validation
+輸入影片
+   → frame-accurate 切割（以 frame 索引為邊界，而非粗略的時間切割）
+   → N 個平行 ffmpeg | aomenc job（每個產生一個 AV1 IVF segment）
+   → FFmpeg concat demuxer + stream copy 合併（video 絕不重新編碼）
+   → 保留原始 audio / subtitles / chapters / metadata
+   → 最終容器 + 完整驗證
 ```
 
-It is designed for fully offline Linux environments: only **Python 3 (stdlib)**,
-**ffmpeg**, **ffprobe** and **aomenc** are required. No pip packages, no Docker,
-no AV1an.
+專為完全離線的 Linux 環境設計：只需要 **Python 3（標準函式庫）**、**ffmpeg**、
+**ffprobe** 與 **aomenc**。不需要 pip package、不需要 Docker、不需要 AV1an。
 
 ---
 
-## Requirements
+## 系統需求
 
-| Tool     | Notes                                                        |
-|----------|--------------------------------------------------------------|
-| Python   | 3.9+ (standard library only)                                 |
-| ffmpeg   | >= 4.1 recommended (9.x tested)                              |
-| ffprobe  | ships with ffmpeg                                            |
-| aomenc   | from the libaom package (e.g. `libaom-tools` on Debian/Ubuntu) |
+| 工具      | 備註                                                          |
+|-----------|---------------------------------------------------------------|
+| Python    | 3.9+（只用標準函式庫）                                        |
+| ffmpeg    | 建議 >= 4.1（9.x 已測試）                                     |
+| ffprobe   | 隨 ffmpeg 附帶                                               |
+| aomenc    | 來自 libaom 套件（Debian/Ubuntu 是 `libaom-tools`）            |
 
-Run `aomp --check-env` to verify that all three binaries are found and report
-their versions.
+執行 `aomp --check-env` 可確認三個二進位檔都有找到並顯示版本。
 
 ---
 
-## Installation
+## 安裝
 
-No installation is required — copy the `aomp/` directory anywhere and run it:
+不需要安裝 — 把 `aomp/` 目錄複製到任何地方即可執行：
 
 ```bash
-# from the repository root
+# 從專案根目錄執行
 python3 -m aomp --help
 
-# or via the bundled launcher
+# 或使用隨附的 launcher
 ./bin/aomp --help
 
-# or optionally install as a package
-pip install .            # needs an internet build for setuptools; offline users skip this
+# 或選擇性地安裝為套件（需能存取 PyPI；離線使用者跳過這步）
+pip install .
 ```
 
-Offline deployment: copy the whole repository (or just `aomp/`) to the target
-machine. Point at non-PATH binaries with `--ffmpeg`, `--ffprobe`, `--aomenc`.
+離線部署：把整個專案（或只要 `aomp/`）複製到目標機器即可。二進位檔不在 PATH 時，
+用 `--ffmpeg`、`--ffprobe`、`--aomenc` 指定路徑。
 
 ---
 
-## Usage
+## 使用方式
 
 ```
 aomp [options] INPUT
 ```
 
-| Option | Meaning |
+| 選項 | 說明 |
 |---|---|
-| `-o, --output PATH` | output file (default `<input>.av1.mkv`) |
-| `-w, --workers N` | number of parallel aomenc jobs (default 1) |
-| `-s, --segment-duration SEC` | segment length in seconds (default 60) |
-| `--segment-frames N` | frames per segment (alternative to duration) |
-| `--aomenc-args "STRING"` | aomenc options as one shell-quoted string (repeatable) |
-| `-a, --aomenc-arg ARG` | a single verbatim aomenc option (repeatable) |
-| `--container mkv\|webm` | output container (default mkv; webm if output ends in `.webm`) |
-| `--threads N` | aomenc threads per worker (default `cpu_count // workers`) |
-| `--strict-seek` | decode-from-start per segment (slower, maximal seek accuracy) |
-| `--keep-temp` | keep the work directory after success |
-| `--no-verify` | skip final validation |
-| `--infer-color-metadata` | inject source color primaries/transfer/matrix into aomenc |
-| `--allow-cfr-convert` | allow VFR input to be re-timed to constant frame rate |
-| `--fast-count` | trust the container frame count instead of decoding once |
-| `--max-retries N` | per-segment retries before marking failed (default 2) |
-| `--fresh` | ignore the existing manifest and start from scratch |
-| `--workdir DIR` | custom temporary work directory |
-| `--ffmpeg / --ffprobe / --aomenc PATH` | override binary locations |
-| `--check-env` | print tool versions and exit |
-| `--quiet` | suppress progress output |
+| `-o, --output PATH` | 輸出檔（預設 `<input>.av1.mkv`） |
+| `-w, --workers N` | 平行 aomenc job 數量（預設 1） |
+| `-s, --segment-duration SEC` | segment 長度（秒，預設 60） |
+| `--segment-frames N` | 每個 segment 的 frame 數（duration 的替代方案） |
+| `--aomenc-args "STRING"` | 一整串 shell-quoted 的 aomenc 參數（可重複） |
+| `-a, --aomenc-arg ARG` | 單一逐字 aomenc 參數（可重複） |
+| `--container mkv\|webm` | 輸出容器（預設 mkv；輸出檔名為 `.webm` 時自動用 webm） |
+| `--threads N` | 每個 worker 的 aomenc threads（預設 `cpu_count // workers`） |
+| `--aomenc-input auto\|y4m\|raw\|file` | 餵給 aomenc 的輸入方式（預設 auto；見「aomenc 輸入模式」） |
+| `--strict-seek` | 每個 segment 從頭 decode（較慢，最大 seek 精確度） |
+| `--keep-temp` | 成功後保留工作目錄 |
+| `--no-verify` | 跳過最終驗證 |
+| `--infer-color-metadata` | 把來源的 color primaries/transfer/matrix 注入 aomenc |
+| `--allow-cfr-convert` | 允許 VFR 輸入重新定時為固定 frame rate |
+| `--fast-count` | 信任 container 的 frame 數，跳過一次完整 decode |
+| `--max-retries N` | 每個 segment 在標記失敗前重試次數（預設 2） |
+| `--fresh` | 忽略現有 manifest，從零重新開始 |
+| `--workdir DIR` | 自訂暫存工作目錄 |
+| `--ffmpeg / --ffprobe / --aomenc PATH` | 覆寫二進位檔位置 |
+| `--check-env` | 顯示工具版本後結束 |
+| `--quiet` | 隱藏進度輸出 |
 
-### Passing aomenc arguments
+### 傳遞 aomenc 參數
 
-Two forms are supported; both are combined in order:
+支援兩種形式，會依序合併：
 
 ```bash
-# full string (POSIX quoting; values with spaces must be quoted)
+# 整串字串（POSIX quoting；含空白的值要加引號）
 --aomenc-args "--cpu-used=6 --end-usage=q --cq-level=30"
 
-# or individual tokens
+# 或逐個參數
 -a --cpu-used=6
 -a --end-usage=q
 -a --cq-level=30
 ```
 
-Arguments that aomp controls itself are rejected with a clear error:
-`-o`, `--output-file`, `--y4m`, `--ivf`, `--obu`, `--limit`, `--pass`,
-`--passes` (multi-pass), `--fpf`, `--webm`, and stray positional tokens.
-Multi-pass is not supported in parallel mode.
+短參數（`-w`、`-h`、`-t`、`-b`、`-p` 等，值用空格分隔）也支援，例如
+`-w 1920 -h 1080 -t 8 -b 10 -p 2` 可直接放入 `--aomenc-args`。
+
+由 aomp 自行管理的參數會被明確拒絕：`-o`、`--output-file`、`--y4m`、`--ivf`、
+`--obu`、`--limit`、`--pass`、`--fpf`，以及非 `-` 開頭的 positional token。
+`--webm` 會被自動忽略並警告（改用 `--container webm`）。
+
+**2-pass 支援**：`--passes=2`（或 `-p 2`）可用。每個 segment 各自執行一次
+2-pass（工具會自動注入獨立的 `--fpf=<seg>.fpf` 避免平行碰撞）。
+注意：segment 各自分配位元率，與整片 2-pass 的位元率分配略有不同。
 
 ### Threads / oversubscription
 
-`aomp` defaults to `aomenc --threads=<cpu_count // workers>` so that
-`workers × threads` does not oversubscribe the CPU. If your `--aomenc-args`
-already contain `--threads`, your value is respected. Use `--threads N` to set
-it explicitly.
+`aomp` 預設使用 `aomenc --threads=<cpu_count // workers>`，避免
+`workers × threads` 造成 CPU oversubscription。如果你的 `--aomenc-args`
+已經含 `--threads`，則以你的值為準。也可以用 `--threads N` 明確指定。
+
+### aomenc 輸入模式
+
+`aomp` 啟動時會執行 `aomenc --help` 偵測該 build 是否支援 `--y4m`，再依
+`--aomenc-input`（預設 `auto`）決定怎麼餵輸入：
+
+| 模式 | 行為 |
+|---|---|
+| `auto`（預設） | 有 `--y4m` flag → Y4M pipe；沒有 → raw planar pipe（`--i420/--i422/--i444 --width --height --fps`，pixel format / bit depth / fps 自動帶入） |
+| `y4m` | 強制 Y4M pipe；沒有 flag 時省略 `--y4m`、靠 build 自動嗅探 stdin 的 `YUV4MPEG2` magic |
+| `raw` | 強制 raw planar pipe |
+| `file` | 每個 segment 先寫成暫存 `.y4m` 檔再餵給 aomenc（見下方說明） |
+
+**自動 fallback**：某些 aomenc build 在 **good-quality 模式 + stdin 輸入**時會當機
+（例如 Windows 版 aomenc v3.14.1；用檔案輸入則完全正常）。工具偵測到 segment
+以 crash 方式失敗（exit code 異常）時，會**自動切到 `file` 模式**重新編碼失敗的
+segment，並顯示警告。你平常直接 `aomenc input.y4m -o out.webm ...` 的用法不受影響；
+用本工具時它會自己處理。`file` 模式的代價是暫存檔佔磁碟（約等於各 segment 的
+原始大小），可用較短的 `--segment-duration` 控制。
+
+兩種/三種模式的 frame-accurate 切割、IVF 輸出、合併與驗證流程完全相同。
 
 ---
 
-## Examples
+## 範例
 
 ```bash
-# basic encode, 8 workers, 60 s segments
+# 基本編碼：8 workers、每段 60 秒
 aomp input.mkv -o output.mkv --workers 8 --segment-duration 60 \
   --aomenc-args "--cpu-used=6 --end-usage=q --cq-level=30"
 
-# short segment test
+# 短 segment 測試
 aomp input.mkv -o test.mkv --workers 2 --segment-duration 10 \
   --aomenc-args "--cpu-used=8 --end-usage=q --cq-level=40"
 
-# resume an interrupted/failed run (same command, completed segments are reused)
+# resume 中斷/失敗的執行（同一命令，已完成 segment 會被重用）
 aomp input.mkv -o output.mkv --workers 8 --segment-duration 60 \
   --aomenc-args "--cpu-used=6 --end-usage=q --cq-level=30"
 
-# check the environment (offline machines)
+# 檢查環境（離線機器）
 aomp --check-env
+
+# 2-pass、good 模式（對應你平常的 aomenc 用法；--webm 會被自動處理）
+aomp input.y4m -o output.mkv --workers 4 --segment-duration 60 \
+  --aomenc-args "--cpu-used=8 -t 8 --end-usage=q --cq-level=40 -b 10 -p 2 \
+                --kf-max-dist=48 --enable-fwd-kf=1 --lag-in-frames=35 \
+                --frame-boost=1 --arnr-maxframes=15 --quant-b-adapt=1 \
+                --bias-pct=100"
+
+# 需要暫存 y4m 檔的 build（good 模式吃 stdin 會當機的那種）可手動指定，避免先當一輪
+aomp input.y4m -o output.mkv --workers 4 --segment-duration 60 \
+  --aomenc-input file \
+  --aomenc-args "--cpu-used=8 --end-usage=q --cq-level=40 -b 10 -p 2 ..."
 ```
 
-### Resume semantics
+### Resume 語意
 
-Every run writes `<output>.work/manifest.json`. On a later run with the same
-input and configuration, segments whose IVF file exists **and** matches the
-recorded size + SHA-256 are skipped. Encode output is written to
-`seg_XXXXXX.ivf.part` and renamed only after a clean exit, so a crashed job can
-never be mistaken for a finished one. On failure aomp exits non-zero, keeps the
-work directory, and lists the failed segments — re-run the identical command to
-finish only the missing work.
+每次執行都會寫入 `<output>.work/manifest.json`。之後以相同的輸入與設定重新執行時，
+IVF 檔案存在**且**符合記錄的 size + SHA-256 的 segment 會被略過。編碼輸出先寫成
+`seg_XXXXXX.ivf.part`，只有在正常結束後才改名，因此崩潰留下的半成品絕不會被誤認為完成。
+失敗時 aomp 以 non-zero exit code 結束、保留工作目錄、列出失敗的 segment —
+重新執行同一命令即可只完成剩下的工作。
 
-If the input file changed, or the aomenc arguments / segment plan changed, the
-manifest is considered stale and encoding restarts automatically (with a
-warning).
+如果輸入檔變更，或 aomenc 參數 / segment 計畫變更，manifest 視為過期並自動重啟
+（會顯示警告）。
 
 ---
 
-## How it works
+## 運作原理
 
-1. **Analyze** — ffprobe reads duration, frame rate, dimensions, pixel format,
-   audio/subtitle/chapter/color metadata, SAR.
-2. **Count frames** — one decode pass (`-count_frames`) yields the authoritative
-   frame count *and* the presentation-order timestamps used for VFR detection.
-3. **Plan** — segments are frame-index ranges (`[start_frame, end_frame)`) so
-   nothing is lost, duplicated or reordered.
-4. **Encode** — each worker runs
+1. **分析** — ffprobe 讀取 duration、frame rate、尺寸、pixel format、
+   audio/subtitle/chapter/color metadata、SAR。
+2. **計算 frame 數** — 一次 decode pass（`-count_frames`）同時取得權威 frame 數
+   *以及*用於 VFR 偵測的 presentation-order 時間戳。
+3. **切割** — segment 是 frame-index 區間（`[start_frame, end_frame)`），
+   不會遺失、重複或亂序。
+4. **編碼** — 每個 worker 執行
    `ffmpeg -ss <start> -i input -frames:v <n> -f yuv4mpegpipe - | aomenc --y4m - --ivf -o seg.ivf …`
-   (no intermediate raw files; the Y4M is streamed). Jobs are pulled from a
-   queue; at most `--workers` run at once.
-5. **Mux** — `ffmpeg -f concat` recombines the IVF segments with `-c copy`
-   (video never re-encoded) and copies the original audio, subtitles, chapters
-   and metadata into an MKV/WebM.
-6. **Verify** — the output is probed and fully decoded: container, codec,
-   dimensions, frame rate, audio streams, duration and exact frame count.
+   （無 intermediate raw 檔；Y4M 直接串流）。job 由 queue 依序取得，最多
+   `--workers` 個同時執行。
+5. **合併** — `ffmpeg -f concat` 用 `-c copy` 重組 IVF segment（video 從不重新編碼），
+   並把原始 audio、subtitles、chapters、metadata 一起複製進 MKV/WebM。
+6. **驗證** — 對輸出做 probe 與完整 decode：container、codec、尺寸、frame rate、
+   audio streams、duration 與精確 frame 數。
 
-### Correctness notes
+### 正確性備註
 
-- **Frame accuracy**: `-ss` before `-i` is frame-accurate for re-encoding
-  (ffmpeg seeks to the nearest keyframe and decodes forward). The final
-  validation decodes the whole output and asserts the exact frame count, so any
-  pathological container that mis-seeks fails validation instead of silently
-  producing a wrong file. `--strict-seek` (decode-from-start) is the fallback.
-- **VFR**: inputs whose presentation timestamps vary are **rejected** by default
-  (`--allow-cfr-convert` re-times to the average frame rate, slightly changing
-  duration; frame count is preserved).
-- **Interlaced input**: automatically de-interlaced with `yadif` (warned).
-- **Anamorphic video**: the source SAR is preserved in the output.
-- **10/12-bit video**: fed to aomenc as 10/12-bit Y4M (`-strict -1`); the bit
-  depth is preserved. `--bit-depth` overrides the depth (conversion is done by
-  ffmpeg).
-- **Color metadata**: not set by default; use `--infer-color-metadata` to inject
-  the source primaries/transfer/matrix into aomenc when the source reports them.
+- **Frame 精確度**：`-ss` 放在 `-i` 前對 re-encode 輸出是 frame-accurate 的
+  （ffmpeg 會 seek 到最近的 keyframe 再往前 decode）。最終驗證會完整 decode 整個輸出
+  並斷言精確 frame 數，因此任何會 mis-seek 的病態 container 都會讓驗證失敗，
+  而不是默默產出錯誤檔案。`--strict-seek`（decode-from-start）是更保守的選項。
+- **VFR**：presentation timestamps 會變動的輸入**預設拒絕**（`--allow-cfr-convert`
+  會以平均 frame rate 重新定時，duration 略變；frame 數不變）。
+- **Interlaced 輸入**：自動用 `yadif` 去交錯（會警告）。
+- **Anamorphic 影片**：來源 SAR 會保留在輸出中。
+- **10/12-bit 影片**：以 10/12-bit Y4M 餵給 aomenc（`-strict -1`）；bit depth 保留。
+  `--bit-depth` 可覆寫深度（由 ffmpeg 做轉換）。
+- **Color metadata**：預設不設定；來源有回報時，用 `--infer-color-metadata` 把
+  primaries/transfer/matrix 注入 aomenc。
 
 ---
 
-## Work directory
+## 工作目錄
 
 ```
 <output>.work/
-  manifest.json      # input signature, media info, plan, args, per-segment state
+  manifest.json      # input signature、media 資訊、plan、args、每個 segment 的狀態
   segments/
-    seg_000000.ivf        # completed AV1 segment (atomic rename from .part)
-    seg_000000.ivf.part   # in-progress output
-    concat.txt            # concat demuxer list (built at mux time)
+    seg_000000.ivf        # 完成的 AV1 segment（從 .part atomic rename）
+    seg_000000.ivf.part   # 進行中的輸出
+    concat.txt            # concat demuxer 清單（mux 時產生）
   logs/
     seg_000000_ffmpeg.log
     seg_000000_aomenc.log
     mux.log
 ```
 
-After a successful run the work directory is removed unless `--keep-temp` is
-given. After a failure it is always kept so you can resume.
+成功後工作目錄會被刪除，除非指定 `--keep-temp`。失敗後則一律保留，方便 resume。
 
 ---
 
-## Testing
+## 測試
 
-The test suite is stdlib-only and uses a **stub `aomenc`** that mimics the
-aomenc CLI and encodes with ffmpeg's `libaom` encoder, so the full pipeline can
-be exercised on machines without a real aomenc binary:
+測試套件只用標準函式庫，並使用一個模仿 aomenc CLI 的 **stub `aomenc`**
+（用 ffmpeg 的 `libaom` encoder），因此沒有真實 aomenc 二進位檔的機器
+也能完整測試整條 pipeline：
 
 ```bash
 python3 tests/run_tests.py
 ```
 
-Covered scenarios: basic flow (video+audio+subs+chapters+metadata), workers=1,
-many segments, resume (only the missing segment is re-encoded), segment failure
-then resume, keep-temp, `--check-env`, `--help`, argument validation, input
-change invalidation, VFR reject/convert, SAR preservation, and aomenc-arg
-quoting passthrough.
+涵蓋的情境：基本流程（video+audio+subs+chapters+metadata）、workers=1、
+多 segment、resume（只重編缺失的 segment）、segment 失敗後 resume、keep-temp、
+`--check-env`、`--help`、參數驗證、輸入變更失效、VFR 拒絕/轉換、SAR 保留、
+aomenc-arg quoting 透傳。
 
-To test against a real aomenc, point `--aomenc /usr/bin/aomenc` in any command.
+要對真實 aomenc 測試，在任何命令中把 `--aomenc` 指向 `/usr/bin/aomenc` 即可。
 
 ---
 
-## Known limitations
+## 已知限制
 
-- **Multi-pass encoding** is not supported (`--passes=2` is rejected).
-- **Multiple video streams** in the input: only the first is encoded; extra
-  video tracks are dropped.
-- **VFR input** is rejected unless `--allow-cfr-convert` is used; conversion
-  re-times the video to the average frame rate (duration changes slightly, frame
-  count is preserved).
-- **Interlaced input** is auto-de-interlaced; no "keep interlaced" mode.
-- **WebM output** requires audio that WebM accepts (e.g. Opus/Vorbis) since the
-  audio is stream-copied, never re-encoded.
-- **Fast count mode** (`--fast-count`) trusts the container's frame count and
-  disables VFR detection; use it only on known CFR files.
-- The work directory must be exclusive to one run at a time.
-- A full `aomenc` CLI (colors, `--threads`, pass handling) could not be verified
-  offline on the development machine; the tool only hardcodes the stable aomenc
-  interface (`--y4m`, `-`, `--ivf`, `-o`, `--threads`) and passes everything
-  else through verbatim. Run `aomp --check-env` on the target machine first.
+- **Multi-pass**：`--passes=2` 支援（每個 segment 獨立 2-pass，位元率分配以 segment
+  為單位）；3-pass（`--passes=3`）不支援。
+- **多個 video stream**：只編第一個，其餘 video 軌會被捨棄。
+- **VFR 輸入**除非使用 `--allow-cfr-convert`，否則拒絕；轉換會以平均 frame rate
+  重新定時（duration 略變，frame 數不變）。
+- **Interlaced 輸入**會自動去交錯，沒有保留交錯模式。
+- **WebM 輸出**要求音訊是 WebM 接受的 codec（例如 Opus/Vorbis），因為音訊只 stream copy，
+  絕不重新編碼；容器請用 `--container webm`（aomenc 的 `--webm` 會被自動忽略）。
+- **`file` 輸入模式**（`--aomenc-input file`）會產生等於各 segment 原始大小的暫存
+  `.y4m` 檔；encode 成功後自動刪除。
+- **Fast count 模式**（`--fast-count`）信任 container 的 frame 數並停用 VFR 偵測；
+  只適用於確定是 CFR 的檔案。
+- 工作目錄一次只能由一個執行例使用。
+- 部分 aomenc build 的 good-quality 模式在 **stdin 輸入**時會當機（用檔案輸入正常）；
+  工具會自動 fallback 到 `file` 模式，但代價是暫存檔較大。某些 build 對**極短影片**
+  也可能在 good 模式當機——這與本工具無關（直接跑 aomenc 也一樣）。
+- 完整的 `aomenc` CLI（colors、`--threads`、pass 處理）無法在開發機離線完整驗證；
+  工具只硬編碼穩定的 aomenc 介面，其餘參數原樣透傳。請先在目標機執行 `aomp --check-env`。
