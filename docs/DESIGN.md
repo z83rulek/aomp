@@ -1,0 +1,223 @@
+# aomp 技術設計與驗證文件
+
+本文件說明「平行 aomenc 影片編碼工具」的架構、關鍵設計決策、驗證結果與已知限制。
+使用說明與安裝方式請見根目錄的 `README.md`。
+
+---
+
+## 1. 總覽
+
+```
+輸入影片
+   → ffprobe 分析（媒體資訊）
+   → 一次 decode pass 取得權威 frame 數 + presentation-order 時間戳（兼作 VFR 偵測）
+   → frame-index 切割為 N 個 segment
+   → 平行執行 N 個 worker（最多 --workers 個同時）
+      每個 worker: ffmpeg -ss <start> -i input -frames:v <n> -f yuv4mpegpipe -
+                   | aomenc --y4m - --ivf -o seg_XXXXXX.ivf.part
+   → .part 成功後 atomic rename 為 .ivf，並記錄 size + SHA-256 到 manifest
+   → FFmpeg concat demuxer + stream copy 合併（video 零 re-encode）
+   → 原始 audio / subtitles / chapters / metadata / SAR 一起 stream copy
+   → 完整驗證（container、codec、dimensions、fps、audio、duration、精確 frame 數）
+   → 成功後清理 workdir（--keep-temp 可保留）
+```
+
+### 模組架構
+
+```
+cli.py        CLI 解析、argv 預處理、流程編排、manifest 生命週期、exit code
+media.py      ffprobe 分析、frame count、VFR 偵測、pixel format 映射
+segment.py    frame-accurate 切割（[start_frame, end_frame)）
+encode.py     Job queue + worker 線程、ffmpeg|aomenc pipe、atomic rename、retry、中斷處理
+manifest.py   manifest/resume、input+args hash、checksum 驗證
+mux.py        concat demuxer 合併 + audio/subs/chapters/metadata/SAR 保留
+verify.py     輸出驗證（probe + 全 decode frame 計數）
+progress.py   進度 UI（TTY 多行 / 非 TTY 週期摘要）
+util.py       共用工具（subprocess、sha256、kill、atomic write）
+```
+
+---
+
+## 2. 關鍵設計決策
+
+### 2.1 Pipeline：FFmpeg pipe → aomenc（不產生 intermediate raw file）
+
+評估過三種方案：
+
+| 方案 | 缺點 | 結論 |
+|---|---|---|
+| A. 先切出 intermediate segment 檔（Y4M/raw） | 1080p 約 60 MB/s，2 小時影片的暫存檔非常大；disk I/O 成為瓶頸 | 捨棄 |
+| B. **FFmpeg pipe → aomenc** | 無 | **採用**：無中間 raw 檔；resume 用「IVF 存在 + size + SHA-256」判斷；失敗只需重跑單一 segment |
+| C. 直接餵 MKV segment 給 aomenc | aomenc 不吃 MKV（只吃 Y4M/raw） | 不可行 |
+
+每個 segment 的實際命令：
+
+```
+ffmpeg -hide_banner -loglevel error -nostdin
+       -ss <start_time> -i INPUT -frames:v <N> -an -sn -dn
+       [-vf yadif] -pix_fmt <fmt> -strict -1 -f yuv4mpegpipe -
+       | aomenc --y4m - --ivf -o seg_XXXXXX.ivf.part <user args> [--threads=N]
+```
+
+### 2.2 Frame-accurate 切割
+
+- **權威 frame 數**：`ffprobe -count_frames` 完整 decode 一次，得到 `nb_read_frames`。
+- **切割邊界**：以 **frame index** 為單位（`[start_frame, end_frame)`），不依賴粗略時間切割。
+  `frames_per_segment = round(fps × segment_duration)`，最後一段取餘數。
+- **`-ss` 前綴 seek**：ffmpeg 對 re-encode 輸出會先 seek 到最近的 keyframe 再向前 decode，
+  在 `-ss`（input seeking）+ `-frames:v <N>` 下是 frame-accurate 的（實測 240/240 frame 逐段 80/80/80）。
+- **安全網**：最終驗證會完整 decode 輸出並比對 frame 數；任何病態 container 造成的
+  mis-seek 都會讓驗證失敗（而非默默產出錯誤檔案）。另有 `--strict-seek`
+  （decode-from-start）作為最保守選項。
+- **VFR 不允許默默轉換**：VFR 輸入預設拒絕（exit 2 + 明確訊息），除非 `--allow-cfr-convert`。
+
+### 2.3 VFR 偵測
+
+- 不可依賴 `avg_frame_rate != r_frame_rate`（MKV 對兩者常誤報為相同，即使實際 VFR）。
+- 也不可依賴 packet pts 差值（B-frame 重排序會讓 CFR 檔的 deltas 大量跳動）。
+- **解法**：在 `-count_frames` 的同一次 decode pass 中同時輸出 `frame=pts_time`
+  （presentation order），對連續 frame 的 pts 差值做 median + 相對容差（2ms 或 5% × median），
+  偏差 > 1% 的 frame 比例超過門檻即判為 VFR。CFR 檔因 container timebase（1ms）量化造成的
+  ±1ms 抖動不會誤判。
+
+### 2.4 平行化與 oversubscription
+
+- worker 數由 `--workers` 指定，不猜測 CPU 數。
+- aomenc 預設可吃到所有核心；若使用者未指定 `--threads`，工具自動注入
+  `--threads=<cpu_count // workers>`，避免 `workers × threads` oversubscription。
+- 使用者若有指定（`--aomenc-arg --threads=N` 或 `--threads N`），一律尊重。
+- **Job queue**：worker 以「atomic claim」方式從 manifest 取 segment（在鎖內同時標記
+  running），杜絕兩個 worker 搶到同一 segment 的 race condition。
+
+### 2.5 合併（零 re-encode）
+
+- aomenc 輸出 IVF segment；全部完成後用 `ffmpeg -f concat`（demuxer）讀取，
+  `-c:v copy` 組合，**AV1 video 從頭到尾不 re-encode**。
+- IVF 本身不含 fps；依賴 AV1 sequence header 的 timing info 讓 ffmpeg 判讀。
+  為防真實 aomenc 輸出不帶 timing info 的 edge case，mux 時額外加
+  `-r <fps>`（精確分數格式，如 `-r 24000/1001`）強制 output frame rate。
+- 音訊/字幕/chapters/metadata/SAR 全部從原檔 stream copy 保留：
+  `-map 0:v:0 -map 1:a? -map 1:s? -map 1:d? -map_chapters 1 -map_metadata 1`。
+- concat list 內的路徑做單引號 escaping（`'` → `'\''`），絕對路徑用 `/` 分隔。
+
+### 2.6 Resume / Manifest
+
+- 每次執行寫入 `<output>.work/manifest.json`，內容含：
+  input signature（路徑、size、mtime_ns）、media 資訊、segment 計畫與邊界、
+  aomenc args hash、worker/threads 設定、每個 segment 的狀態/IVF 檔名/size/SHA-256/
+  exit code/錯誤/耗時/完成時間。
+- **編碼原子性**：aomenc 寫 `.part`，成功 exit 0 才 `os.replace` 為 `.ivf`；
+  因此「半成品被誤認成功」不可能發生。
+- **resume 驗證**：重跑時對每個 done segment 比對檔案存在 + size + SHA-256；
+  任何不符 → 重設 pending 並刪除該檔。`running`/`failed` 狀態 → 重設 pending。
+- **失效判定**：input signature 或 args hash（含 aomenc args、threads、pix_fmt、
+  strict、deinterlace、segment 邊界）任一改變 → 自動重啟（警告 + 清空 workdir）。
+- **失敗處理**：segment 失敗先 retry（`--max-retries`，預設 2），仍失敗則標記 failed、
+  保存錯誤、終止時 exit non-zero，**已完成 segment 全部保留**；重新執行同一命令即續傳。
+
+### 2.7 中斷與 process 清理
+
+- 每個 ffmpeg/aomenc 用 `start_new_session=True` 建立獨立 process group；
+  中斷（Ctrl-C）時對整個 group `killpg(SIGKILL)`，避免 orphan process。
+- worker 在等待迴圈中每 0.2s 檢查 stop_event；被取消的 segment 回到 pending，
+  下次 resume 重新處理。
+- 非預期例外（如 `os.replace` OSError）會被捕獲並把該 segment 標記 failed，
+  不會讓 worker 線程死亡造成 segment 卡在 running。
+
+### 2.8 驗證
+
+1. ffprobe 檢查 container（matroska/webm）
+2. video stream：codec = av1、dimensions 一致、fps 在 1% 內
+3. audio stream：數量、sample rate、channels 與來源一致
+4. **完整 decode**（`-f framecrc`）：frame 數必須等於來源 frame 數（同時驗證可解碼性）
+5. duration 以 `frame_count / fps` 為基準（比對 container duration，容差 1.5 frame）
+
+---
+
+## 3. 已驗證的行為（測試矩陣）
+
+`python3 tests/run_tests.py`（stdlib-only，用 ffmpeg libaom 的 stub aomenc）全部通過：
+
+| 情境 | 結果 |
+|---|---|
+| 基本流程（video + AAC + SRT + chapters + title） | 288/288 frame、24fps、audio/subs/chapters/metadata 保留 |
+| workers=1、多 segment、單一 segment | frame 數精確 |
+| resume（刪除一個 IVF） | 只重編被刪的那一段 |
+| segment 失敗（注入失敗）後 resume | 只重編失敗的那一段，exit code 正確 |
+| `running` 狀態殘留（模擬 crash） | reconcile 重設並重編 |
+| IVF 被截斷 | size/checksum 不符 → 重編 |
+| 輸入檔內容變更 | 自動重啟 |
+| `--fresh` | 清空重來 |
+| VFR 輸入 | 預設拒絕（exit 2）；`--allow-cfr-convert` 後 80/80 frame 正確 |
+| SAR（4:3 anamorphic） | 輸出 SAR = 4:3 |
+| 10-bit（yuv420p10le） | 輸出維持 10-bit |
+| interlaced | 自動 yadif，frame 數不變 |
+| `--strict-seek` | frame 數精確 |
+| 30 segments × 8 workers 壓力 | 150/150 frame 精確，無 race |
+| `--check-env` / `--help` | 正常 |
+| 參數驗證（`-o`、multi-pass、positional） | 明確拒絕（exit 2） |
+| aomenc-args quoting（含空格/等號/短參數） | 正確傳遞 |
+| 輸出目錄不存在 | 明確錯誤（exit 2） |
+
+另外以真實驗證：`-ss` + `-frames:v` 精確取段（240 frame 切成 80/80/80）、
+IVF concat → MKV 後 24fps 正確判讀、AAC 48kHz 完整保留、yuvj→yuv420p range 轉換正確
+（128→126，無色偏）。
+
+---
+
+## 4. 對 aomenc CLI 的依賴（不可離線驗證的部分）
+
+工具硬編碼使用的 aomenc 介面只有以下穩定選項，其餘全部原樣透傳：
+
+| 選項 | 用途 |
+|---|---|
+| `--y4m` | 告訴 aomenc 從 stdin 讀 Y4M |
+| `-`（positional） | stdin 為輸入 |
+| `--ivf` | 輸出 IVF（預設可能是 webm） |
+| `-o FILE` | 輸出檔路徑 |
+| `--threads=N` | 自動注入（使用者指定則不注入） |
+
+被拒絕/限制的使用者參數（避免衝突）：`-o`、`--output-file`、`--y4m`、`--ivf`、
+`--obu`、`--limit`、`--pass`/`--passes`（multi-pass 不支援，`--passes=1` 除外）、
+`--fpf`、`--webm`、`--input-bit-depth`、非 `-` 開頭的 positional token。
+
+開發機（Windows）無真實 aomenc 二進位，故上述介面假設以 aomenc 官方 CLI 文件為準；
+部署後請先在目標機執行 `aomp --check-env` 確認版本。
+
+---
+
+## 5. 已知限制
+
+- multi-pass 不支援（平行模式下 pass-file 會互相碰撞，明確拒絕）。
+- 輸入含多個 video stream 時只編第一個，其餘 video 捨棄。
+- VFR 預設拒絕；`--allow-cfr-convert` 會將影片 re-time 為平均 frame rate
+  （duration 略變，frame 數不變）。
+- interlaced 一律自動 yadif，無保留交錯模式。
+- WebM 輸出要求音訊為 WebM 相容 codec（Opus/Vorbis），因音訊只 stream copy。
+- `--fast-count` 信任 container 的 frame 數並停用 VFR 偵測，僅適用於確定為 CFR 的檔案。
+- workdir 一次只能被一個執行例使用（無 lock 檔；並發執行同一 workdir 未定義行為）。
+- attachments（內嵌字型）不保留。
+- ffprobe/framecrc 的完整 decode 驗證對極長影片需要一至數分鐘（正確性優先）。
+
+---
+
+## 6. 檔案清單
+
+```
+aomp/
+  __init__.py   __main__.py
+  cli.py        CLI + 編排
+  media.py      媒體分析 / frame count / VFR / pix_fmt
+  segment.py    frame-accurate 切割
+  encode.py     job queue + workers + pipe + atomic rename
+  manifest.py   resume / checksum
+  mux.py        concat + stream copy
+  verify.py     輸出驗證
+  progress.py   進度 UI
+  util.py       共用工具
+bin/aomp              免安裝 launcher
+tests/run_tests.py    測試套件（stdlib-only）
+tests/stub_aomenc.py  aomenc 測試替身（ffmpeg libaom）
+pyproject.toml        可選 pip install
+README.md             安裝與使用說明
+```

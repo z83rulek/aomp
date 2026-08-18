@@ -1,0 +1,385 @@
+#!/usr/bin/env python3
+"""End-to-end tests for aomp using a stub aomenc (ffmpeg libaom).
+
+Run from the repository root:
+    python tests/run_tests.py
+Requires ffmpeg/ffprobe on PATH.
+"""
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+STUB_PY = os.path.join(ROOT, "tests", "stub_aomenc.py")
+FFMPEG = "ffmpeg"
+FFPROBE = "ffprobe"
+
+FAILURES = []
+
+
+def make_aomenc_stub():
+    if os.name == "nt":
+        path = os.path.join(ROOT, "tests", "aomenc-stub.cmd")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(f'@echo off\n@"{sys.executable}" "{STUB_PY}" %*\n')
+        return path
+    path = os.path.join(ROOT, "tests", "aomenc-stub")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(f'#!/bin/sh\nexec "{sys.executable}" "{STUB_PY}" "$@"\n')
+    os.chmod(path, 0o755)
+    return path
+
+
+def run(cmd, **kw):
+    return subprocess.run(cmd, capture_output=True, text=True, **kw)
+
+
+def aomp(args, extra_env=None):
+    env = dict(os.environ)
+    if extra_env:
+        env.update(extra_env)
+    return run(
+        [sys.executable, "-m", "aomp", "--quiet", *args],
+        cwd=ROOT,
+        env=env,
+    )
+
+
+def make_input(path):
+    meta = os.path.join(os.path.dirname(path), "meta.txt")
+    with open(meta, "w", encoding="utf-8") as f:
+        f.write(
+            ";FFMETADATA1\n"
+            "title=Test Movie\n"
+            "[CHAPTER]\n"
+            "TIMEBASE=1/1000\n"
+            "START=0\n"
+            "END=5000\n"
+            "title=Chapter 1\n"
+            "[CHAPTER]\n"
+            "TIMEBASE=1/1000\n"
+            "START=5000\n"
+            "END=12000\n"
+            "title=Chapter 2\n"
+        )
+    subs = os.path.join(os.path.dirname(path), "subs.srt")
+    with open(subs, "w", encoding="utf-8") as f:
+        f.write(
+            "1\n00:00:01,000 --> 00:00:03,000\nhello\n\n"
+            "2\n00:00:05,000 --> 00:00:07,000\nworld\n\n"
+        )
+    cmd = [
+        FFMPEG, "-hide_banner", "-loglevel", "error", "-y",
+        "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24",
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
+        "-f", "srt", "-i", subs,
+        "-t", "12",
+        "-map", "0:v", "-map", "1:a", "-map", "2:s",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "96k",
+        "-c:s", "srt",
+        "-y", os.path.join(os.path.dirname(path), "base.mkv"),
+    ]
+    r = run(cmd)
+    assert r.returncode == 0, r.stderr
+    r = run([FFMPEG, "-hide_banner", "-loglevel", "error", "-y",
+             "-f", "ffmetadata", "-i", meta,
+             "-i", os.path.join(os.path.dirname(path), "base.mkv"),
+             "-map", "1", "-c", "copy", "-map_metadata", "0", path])
+    assert r.returncode == 0, r.stderr
+
+
+def probe(path, select="v:0", extra=None):
+    cmd = [FFPROBE, "-v", "error", "-select_streams", select, "-count_frames",
+           "-show_entries", "stream=nb_read_frames,codec_name,avg_frame_rate,sample_rate,channels,sample_aspect_ratio",
+           "-of", "default=nw=1", path]
+    if extra:
+        cmd = cmd[:-1] + extra + [path]
+    r = run(cmd)
+    return r.stdout.strip()
+
+
+def ivf_mtimes(work, manifest):
+    out = {}
+    for s in manifest["segments"]:
+        ivf = s.get("ivf")
+        p = os.path.join(work, "segments", ivf) if ivf else None
+        out[s["index"]] = os.path.getmtime(p) if p and os.path.exists(p) else None
+    return out
+
+
+def check(name, cond, detail=""):
+    tag = "PASS" if cond else "FAIL"
+    print(f"  [{tag}] {name} {detail}")
+    if not cond:
+        FAILURES.append(name)
+
+
+def manifest_of(workdir):
+    with open(os.path.join(workdir, "manifest.json"), encoding="utf-8") as f:
+        return json.load(f)
+
+
+def test_basic_flow(tmp):
+    inp = os.path.join(tmp, "in.mkv")
+    make_input(inp)
+    out = os.path.join(tmp, "out.mkv")
+    work = os.path.join(tmp, "out.work")
+    r = aomp([
+        "--ffmpeg", FFMPEG, "--ffprobe", FFPROBE, "--aomenc", STUB,
+        "-o", out, "--workers", "2", "--segment-duration", "4",
+        inp,
+    ])
+    check("basic_flow_rc", r.returncode == 0, f"rc={r.returncode}\n{r.stderr[-2000:]}")
+    if r.returncode == 0:
+        frames = probe(out).splitlines()
+        check("basic_flow_frames", "nb_read_frames=288" in "\n".join(frames),
+              "\n".join(frames))
+        check("basic_flow_codec", "codec_name=av1" in "\n".join(frames))
+        check("basic_flow_fps", "avg_frame_rate=24/1" in "\n".join(frames))
+        audio = probe(out, "a:0").splitlines()
+        check("basic_flow_audio", "codec_name=aac" in "\n".join(audio)
+              and "sample_rate=48000" in "\n".join(audio), "\n".join(audio))
+        subs = probe(out, "s").splitlines()
+        check("basic_flow_subs", bool(subs), "\n".join(subs))
+        chapters = run([FFPROBE, "-v", "error", "-show_chapters",
+                        "-of", "default=nw=1", out]).stdout
+        check("basic_flow_chapters", "Chapter" in chapters or "chapter" in chapters)
+        title = run([FFPROBE, "-v", "error", "-show_entries", "format_tags=title",
+                     "-of", "default=nw=1", out]).stdout
+        check("basic_flow_title", "Test Movie" in title, title.strip())
+    check("basic_flow_cleanup", not os.path.exists(work),
+          "workdir should be removed after success")
+
+
+def test_workers_one(tmp):
+    inp = os.path.join(tmp, "in2.mkv")
+    make_input(inp)
+    out = os.path.join(tmp, "out2.mkv")
+    r = aomp([
+        "--ffmpeg", FFMPEG, "--ffprobe", FFPROBE, "--aomenc", STUB,
+        "-o", out, "--workers", "1", "--segment-frames", "96", inp,
+    ])
+    check("workers1_rc", r.returncode == 0, r.stderr[-1000:])
+    if r.returncode == 0:
+        frames = probe(out).splitlines()
+        check("workers1_frames", "nb_read_frames=288" in "\n".join(frames))
+
+
+def test_single_segment(tmp):
+    inp = os.path.join(tmp, "in3.mkv")
+    make_input(inp)
+    out = os.path.join(tmp, "out3.mkv")
+    r = aomp([
+        "--ffmpeg", FFMPEG, "--ffprobe", FFPROBE, "--aomenc", STUB,
+        "-o", out, "--workers", "2", "--segment-frames", "288", inp,
+    ])
+    check("single_segment_rc", r.returncode == 0, r.stderr[-1000:])
+
+
+def test_resume_skips_done(tmp):
+    inp = os.path.join(tmp, "in4.mkv")
+    make_input(inp)
+    out = os.path.join(tmp, "out4.mkv")
+    base = [
+        "--ffmpeg", FFMPEG, "--ffprobe", FFPROBE, "--aomenc", STUB,
+        "-o", out, "--workers", "1", "--segment-frames", "96", "--keep-temp", inp,
+    ]
+    r = aomp(base)
+    check("resume_run1_rc", r.returncode == 0, r.stderr[-1000:])
+    work = os.path.splitext(out)[0] + ".work"
+    m1 = manifest_of(work)
+    m1m = ivf_mtimes(work, m1)
+    all_done = all(s["status"] == "done" for s in m1["segments"])
+    check("resume_run1_all_done", all_done)
+    if all_done:
+        target = os.path.join(work, "segments", m1["segments"][1]["ivf"])
+        os.remove(target)
+        r2 = aomp(base)
+        check("resume_run2_rc", r2.returncode == 0, r2.stderr[-1000:])
+        m2 = manifest_of(work)
+        m2m = ivf_mtimes(work, m2)
+        reencoded = [i for i in m1m if m1m[i] is not None and m2m.get(i) is not None
+                     and abs(m2m[i] - m1m[i]) > 0.01]
+        check("resume_only_one_reencoded", reencoded == [1], str(reencoded))
+
+
+def test_failure_then_resume(tmp):
+    inp = os.path.join(tmp, "in5.mkv")
+    make_input(inp)
+    out = os.path.join(tmp, "out5.mkv")
+    base = [
+        "--ffmpeg", FFMPEG, "--ffprobe", FFPROBE, "--aomenc", STUB,
+        "-o", out, "--workers", "1", "--segment-frames", "96", "--keep-temp", inp,
+    ]
+    r = aomp(base, extra_env={"AOMP_STUB_FAIL": "seg_000002"})
+    check("fail_rc_nonzero", r.returncode != 0, f"rc={r.returncode}")
+    work = os.path.splitext(out)[0] + ".work"
+    m1 = manifest_of(work)
+    statuses = {s["index"]: s["status"] for s in m1["segments"]}
+    check("fail_marks_segment", statuses.get(2) == "failed", str(statuses))
+    check("fail_keeps_others", statuses.get(0) == "done" and statuses.get(1) == "done",
+          str(statuses))
+    r2 = aomp(base)
+    check("resume_after_fail_rc", r2.returncode == 0, r2.stderr[-1000:])
+    m2 = manifest_of(work)
+    check("resume_after_fail_all_done",
+          all(s["status"] == "done" for s in m2["segments"]),
+          str({s["index"]: s["status"] for s in m2["segments"]}))
+    m1m = ivf_mtimes(work, m1)
+    m2m = ivf_mtimes(work, m2)
+    reencoded = [i for i in m1m if m2m.get(i) is not None
+                 and (m1m[i] is None or abs(m2m[i] - m1m[i]) > 0.01)]
+    check("resume_after_fail_only_failed", reencoded == [2], str(reencoded))
+
+
+def test_keep_temp(tmp):
+    inp = os.path.join(tmp, "in6.mkv")
+    make_input(inp)
+    out = os.path.join(tmp, "out6.mkv")
+    r = aomp([
+        "--ffmpeg", FFMPEG, "--ffprobe", FFPROBE, "--aomenc", STUB,
+        "-o", out, "--segment-frames", "288", "--keep-temp", inp,
+    ])
+    check("keep_temp_rc", r.returncode == 0, r.stderr[-1000:])
+    work = os.path.splitext(out)[0] + ".work"
+    check("keep_temp_workdir_exists", os.path.isdir(work))
+    check("keep_temp_segments", len(os.listdir(os.path.join(work, "segments"))) >= 1)
+
+
+def test_check_env(tmp):
+    r = aomp(["--check-env", "--ffmpeg", FFMPEG, "--ffprobe", FFPROBE, "--aomenc", STUB])
+    check("check_env_rc", r.returncode == 0, r.stderr)
+    check("check_env_reports_aomenc", "[ok] aomenc" in r.stdout, r.stdout)
+
+
+def test_help(tmp):
+    r = run([sys.executable, "-m", "aomp", "--help"], cwd=ROOT)
+    check("help_rc", r.returncode == 0)
+    check("help_mentions_options",
+          "--aomenc-args" in r.stdout and "--workers" in r.stdout and "--segment-duration" in r.stdout)
+
+
+def test_args_validation(tmp):
+    inp = os.path.join(tmp, "in7.mkv")
+    make_input(inp)
+    r = aomp(["--ffmpeg", FFMPEG, "--ffprobe", FFPROBE, "--aomenc", STUB,
+              "--aomenc-args", "-o", inp])
+    check("forbidden_o_rejected", r.returncode == 2, f"rc={r.returncode}")
+    r = aomp(["--ffmpeg", FFMPEG, "--ffprobe", FFPROBE, "--aomenc", STUB,
+              "--aomenc-args", "--passes=2", inp])
+    check("multipass_rejected", r.returncode == 2, f"rc={r.returncode}")
+
+
+def test_input_change_invalidates(tmp):
+    inp = os.path.join(tmp, "in8.mkv")
+    make_input(inp)
+    out = os.path.join(tmp, "out8.mkv")
+    base = [
+        "--ffmpeg", FFMPEG, "--ffprobe", FFPROBE, "--aomenc", STUB,
+        "-o", out, "--segment-frames", "96", inp,
+    ]
+    r = aomp(base)
+    check("input_change_run1", r.returncode == 0, r.stderr[-1000:])
+    with open(inp, "ab") as f:
+        f.write(b"\x00")
+    r2 = aomp(base)
+    check("input_change_run2", r2.returncode == 0, r2.stderr[-1000:])
+    if r2.returncode == 0:
+        frames = probe(out).splitlines()
+        check("input_change_reencoded", "nb_read_frames=288" in "\n".join(frames))
+
+
+def make_vfr_input(path):
+    r = run([FFMPEG, "-hide_banner", "-loglevel", "error", "-y",
+             "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30",
+             "-vf", "select='not(eq(mod(n,3),0))'",
+             "-fps_mode", "vfr", "-c:v", "libx264", "-preset", "ultrafast",
+             "-t", "4", path])
+    assert r.returncode == 0, r.stderr
+
+
+def test_vfr_rejected_and_convert(tmp):
+    inp = os.path.join(tmp, "in9.mkv")
+    make_vfr_input(inp)
+    out = os.path.join(tmp, "out9.mkv")
+    base = ["--ffmpeg", FFMPEG, "--ffprobe", FFPROBE, "--aomenc", STUB,
+            "-o", out, inp]
+    r = aomp(base)
+    check("vfr_rejected", r.returncode == 2, f"rc={r.returncode}")
+    check("vfr_rejected_msg", "variable frame rate" in r.stderr, r.stderr[-300:])
+    r2 = aomp(base + ["--allow-cfr-convert"])
+    check("vfr_convert_rc", r2.returncode == 0, r2.stderr[-1000:])
+    if r2.returncode == 0:
+        frames = probe(out).splitlines()
+        check("vfr_convert_frames", "nb_read_frames=80" in "\n".join(frames),
+              "\n".join(frames))
+
+
+def test_sar_preserved(tmp):
+    sar = os.path.join(tmp, "sar_src.mkv")
+    r = run([FFMPEG, "-hide_banner", "-loglevel", "error", "-y",
+             "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24",
+             "-t", "2", "-vf", "scale=320:180,setsar=4/3",
+             "-c:v", "libx264", "-preset", "ultrafast", "-an", sar])
+    assert r.returncode == 0, r.stderr
+    out = os.path.join(tmp, "sar_out.mkv")
+    r = aomp(["--ffmpeg", FFMPEG, "--ffprobe", FFPROBE, "--aomenc", STUB,
+              "-o", out, "--segment-frames", "24", sar])
+    check("sar_rc", r.returncode == 0, r.stderr[-1000:])
+    if r.returncode == 0:
+        sar_out = run([FFPROBE, "-v", "error", "-select_streams", "v:0",
+                       "-show_entries", "stream=sample_aspect_ratio",
+                       "-of", "default=nw=1", out]).stdout.strip()
+        check("sar_value", sar_out == "sample_aspect_ratio=4:3", sar_out)
+
+
+def test_aomenc_args_passthrough(tmp):
+    inp = os.path.join(tmp, "in10.mkv")
+    make_input(inp)
+    out = os.path.join(tmp, "out10.mkv")
+    r = aomp(["--ffmpeg", FFMPEG, "--ffprobe", FFPROBE, "--aomenc", STUB,
+              "-o", out, "--segment-frames", "288",
+              "--aomenc-args", "--cpu-used=6 --end-usage=q --cq-level=30",
+              "-a", "--foo bar",
+              "-a", "--verbose=2",
+              inp])
+    check("args_passthrough_rc", r.returncode == 0, r.stderr[-1500:])
+
+
+def main():
+    global STUB
+    tmp = tempfile.mkdtemp(prefix="aomp_test_")
+    print(f"test dir: {tmp}")
+    STUB = make_aomenc_stub()
+    print(f"aomenc stub: {STUB}")
+    tests = [
+        test_basic_flow, test_workers_one, test_single_segment,
+        test_resume_skips_done, test_failure_then_resume, test_keep_temp,
+        test_check_env, test_help, test_args_validation,
+        test_input_change_invalidates, test_vfr_rejected_and_convert,
+        test_sar_preserved, test_aomenc_args_passthrough,
+    ]
+    t0 = time.time()
+    for t in tests:
+        print(f"== {t.__name__}")
+        try:
+            t(tmp)
+        except Exception as e:
+            import traceback
+
+            check(t.__name__, False, f"exception: {e}\n{traceback.format_exc()}")
+    print(f"\nelapsed {time.time() - t0:.1f}s")
+    if FAILURES:
+        print(f"\n{len(FAILURES)} FAILURE(S): " + ", ".join(FAILURES))
+        return 1
+    print("\nALL TESTS PASSED")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

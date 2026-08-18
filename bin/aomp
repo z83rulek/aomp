@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# aomp launcher: run without installing (python3 -m aomp from the package dir).
+set -euo pipefail
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+export PYTHONPATH="$DIR${PYTHONPATH:+:$PYTHONPATH}"
+exec python3 -m aomp "$@"

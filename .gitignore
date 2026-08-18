@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+tests/aomenc-stub
+tests/aomenc-stub.cmd
+

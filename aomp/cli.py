@@ -1,0 +1,573 @@
+"""Command-line interface and orchestration."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import shutil
+import sys
+import threading
+
+from . import __version__
+from .encode import EncodeConfig, JobManager
+from .manifest import args_hash, compatible, load, new, save
+from .media import MediaError, analyze_frames, count_frames, probe_input, resolve_pix_fmt
+from .mux import MuxError, mux
+from .progress import Progress
+from .segment import plan_segments
+from .util import run_capture, sha256_file
+from .verify import verify_output
+
+_PRIMARIES = {
+    "bt709": "bt709", "bt470m": "bt470m", "bt470bg": "bt470bg",
+    "smpte170m": "bt601", "smpte240m": "smpte240", "film": "generic_film",
+    "bt2020": "bt2020", "smpte428": "smpte428", "smpte431": "xyz",
+    "smpte432": "xyz", "srgb": "srgb",
+}
+_TRANSFER = {
+    "bt709": "bt709", "gamma22": "bt470m", "gamma28": "bt470bg",
+    "smpte170m": "bt601", "smpte240m": "smpte240", "linear": "linear",
+    "log100": "log100", "log316": "log100_sqrt10", "iec61966-2-1": "srgb",
+    "iec61966-2-4": "iec61966", "bt2020-10": "bt2020", "bt2020-12": "bt2020",
+    "smpte2084": "smpte2084", "smpte428": "smpte428",
+    "arib-std-b67": "hlg", "bt1361e": "bt1361",
+}
+_MATRIX = {
+    "bt709": "bt709", "fcc": "fcc", "bt470bg": "bt470bg",
+    "smpte170m": "bt601", "smpte240m": "smpte240",
+    "bt2020nc": "bt2020_ncl", "bt2020c": "bt2020_cl", "smpte2085": "smpte2085",
+}
+
+
+class ConfigError(Exception):
+    pass
+
+
+def parse_args(argv):
+    if argv is None:
+        argv = sys.argv[1:]
+    argv = list(argv)
+    i = 0
+    while i < len(argv):
+        t = argv[i]
+        if t in ("-a", "--aomenc-arg") and not t.startswith("-a=") and i + 1 < len(argv):
+            argv[i] = f"--aomenc-arg={argv[i + 1]}"
+            del argv[i + 1]
+        i += 1
+    epilog = (
+        "aomenc arguments:\n"
+        "  Use --aomenc-args for a full shell-quoted argument string (repeatable), and/or\n"
+        "  -a/--aomenc-arg for individual verbatim arguments (repeatable). Quoting follows\n"
+        "  POSIX shell rules; values containing spaces must be quoted, e.g.:\n"
+        "    --aomenc-args \"--cpu-used=6 --end-usage=q --cq-level=30\"\n"
+        "  Arguments aomp controls itself (input file, --y4m, --ivf, -o, --limit, multi-pass,\n"
+        "  --webm) cannot be overridden."
+    )
+    p = argparse.ArgumentParser(
+        prog="aomp",
+        description="Parallel aomenc (AV1) video encoder with frame-accurate segmentation,"
+        " resumable jobs and lossless final muxing.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=epilog,
+    )
+    p.add_argument("input", nargs="?", help="input video file")
+    p.add_argument("-o", "--output", help="output file (default: <input>.av1.mkv)")
+    p.add_argument("-w", "--workers", type=int, default=1,
+                   help="number of parallel aomenc workers (default: 1)")
+    p.add_argument("-s", "--segment-duration", type=float, default=None,
+                   help="segment length in seconds (default: 60)")
+    p.add_argument("--segment-frames", type=int, default=None,
+                   help="frames per segment (alternative to --segment-duration)")
+    p.add_argument("--aomenc-args", action="append", default=[], metavar="STRING",
+                   help="aomenc arguments as a shell-quoted string; repeatable")
+    p.add_argument("-a", "--aomenc-arg", action="append", default=[], metavar="ARG",
+                   help="single verbatim aomenc argument; repeatable")
+    p.add_argument("--ffmpeg", default=None, help="path to ffmpeg (default: from PATH)")
+    p.add_argument("--ffprobe", default=None, help="path to ffprobe (default: from PATH)")
+    p.add_argument("--aomenc", default=None, help="path to aomenc (default: from PATH)")
+    p.add_argument("--workdir", default=None,
+                   help="temporary work directory (default: <output>.work)")
+    p.add_argument("--container", choices=("mkv", "webm"), default=None,
+                   help="output container (default: mkv, or webm if output ends in .webm)")
+    p.add_argument("--threads", type=int, default=None,
+                   help="aomenc threads per worker (default: cpu_count // workers)")
+    p.add_argument("--strict-seek", action="store_true",
+                   help="decode from the start for each segment (slower, maximal seek accuracy)")
+    p.add_argument("--keep-temp", action="store_true",
+                   help="keep temporary files after success")
+    p.add_argument("--no-verify", action="store_true", help="skip final output validation")
+    p.add_argument("--infer-color-metadata", action="store_true",
+                   help="inject source color primaries/transfer/matrix into aomenc arguments")
+    p.add_argument("--allow-cfr-convert", action="store_true",
+                   help="allow VFR input to be re-timed as constant frame rate")
+    p.add_argument("--fast-count", action="store_true",
+                   help="trust the container frame count instead of decoding to count frames")
+    p.add_argument("--max-retries", type=int, default=2,
+                   help="per-segment retry attempts before marking failed (default: 2)")
+    p.add_argument("--fresh", action="store_true",
+                   help="ignore any existing manifest and restart encoding from scratch")
+    p.add_argument("--quiet", action="store_true", help="suppress progress output")
+    p.add_argument("--check-env", action="store_true",
+                   help="check ffmpeg/ffprobe/aomenc versions and exit")
+    p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    return p.parse_args(argv)
+
+
+def which_or(name, explicit):
+    if explicit:
+        if os.path.isfile(explicit):
+            return os.path.abspath(explicit)
+        w = shutil.which(explicit)
+        if w:
+            return os.path.abspath(w)
+        raise ConfigError(f"{name} not found at {explicit!r}")
+    w = shutil.which(name)
+    if not w:
+        raise ConfigError(
+            f"{name} not found in PATH; install it or pass --{name} <path>"
+        )
+    return os.path.abspath(w)
+
+
+def collect_aomenc_args(args):
+    out = []
+    for s in args.aomenc_args:
+        try:
+            toks = __import__("shlex").split(s)
+        except ValueError as e:
+            raise ConfigError(f"cannot parse --aomenc-args {s!r}: {e}")
+        out.extend(toks)
+    for a in args.aomenc_arg:
+        out.append(a)
+    has_threads = False
+    bit_depth = None
+    for tok in out:
+        if not tok.startswith("-"):
+            raise ConfigError(
+                f"aomenc argument {tok!r} is not an option; only options are allowed "
+                "(e.g. --cpu-used=4)"
+            )
+        name = tok.split("=", 1)[0]
+        if name in ("-o", "--output-file", "--y4m", "--ivf", "--obu", "--limit",
+                    "--pass", "--fpf", "--webm"):
+            raise ConfigError(
+                f"aomenc option {name!r} is managed by aomp and cannot be overridden"
+            )
+        if name == "--passes":
+            value = tok.split("=", 1)[1] if "=" in tok else None
+            if value not in (None, "1"):
+                raise ConfigError(
+                    "multi-pass encoding (--passes=2) is not supported in parallel mode"
+                )
+        if name == "--threads":
+            has_threads = True
+        if name == "--bit-depth":
+            try:
+                bit_depth = int(tok.split("=", 1)[1])
+            except (IndexError, ValueError):
+                raise ConfigError("--bit-depth requires a value such as --bit-depth=10")
+            if bit_depth not in (8, 10, 12):
+                raise ConfigError("--bit-depth must be 8, 10 or 12")
+        if name == "--input-bit-depth":
+            raise ConfigError(
+                "--input-bit-depth is not supported; aomp feeds Y4M and the bit depth "
+                "follows the source (override with --bit-depth)"
+            )
+    return out, has_threads, bit_depth
+
+
+def infer_color_args(media, existing):
+    given = set()
+    for tok in existing:
+        if "=" in tok:
+            given.add(tok.split("=", 1)[0])
+    out = []
+    for flag, val, table in (
+        ("--color-primaries", media.color_primaries, _PRIMARIES),
+        ("--transfer-characteristics", media.color_transfer, _TRANSFER),
+        ("--matrix-coefficients", media.color_space, _MATRIX),
+    ):
+        if flag in given or not val or val == "unknown":
+            continue
+        mapped = table.get(val)
+        if mapped:
+            out.append(f"{flag}={mapped}")
+    return out
+
+
+def check_env(args):
+    rows = []
+    for name, flag, vargs in (
+        ("ffmpeg", "ffmpeg", ["-version"]),
+        ("ffprobe", "ffprobe", ["-version"]),
+        ("aomenc", "aomenc", ["--help"]),
+    ):
+        exe = getattr(args, flag) or shutil.which(name)
+        if not exe:
+            rows.append((name, False, "not found", ""))
+            continue
+        try:
+            rc, out, err = run_capture([exe] + vargs)
+            first = (out or err).decode("utf-8", "replace").splitlines()[:1]
+            rows.append((name, rc == 0, exe, "\n".join(first)))
+        except OSError as e:
+            rows.append((name, False, exe, str(e)))
+    for name, ok, exe, ver in rows:
+        print(f"[{'ok' if ok else 'FAIL'}] {name}: {exe}")
+        if ver:
+            print(f"        {ver}")
+    return 0 if all(r[1] for r in rows) else 1
+
+
+def media_to_dict(m):
+    return {
+        "duration": m.duration,
+        "fps": str(m.fps),
+        "frame_count": m.frame_count,
+        "width": m.width,
+        "height": m.height,
+        "pix_fmt": m.pix_fmt,
+        "vfr": m.vfr,
+        "interlaced": m.field_order not in ("progressive", "unknown", "undetermined"),
+        "container": m.container,
+        "video_codec": m.video_codec,
+        "audio": [
+            {"codec": a.codec, "sample_rate": a.sample_rate, "channels": a.channels}
+            for a in m.audio
+        ],
+        "subtitle_count": m.subtitle_count,
+        "chapters": m.chapters,
+    }
+
+
+def seg_to_dict(s):
+    return {
+        "index": s.index,
+        "start_frame": s.start_frame,
+        "end_frame": s.end_frame,
+        "start_time": s.start_time,
+        "frames": s.frames,
+        "duration": s.duration,
+    }
+
+
+def fresh_manifest(args, manifest_path, workdir, segments_dir, logs_dir, media, plan,
+                   aomenc_args, ahash, threads, pix_fmt, deinterlace):
+    shutil.rmtree(workdir, ignore_errors=True)
+    os.makedirs(segments_dir, exist_ok=True)
+    os.makedirs(logs_dir, exist_ok=True)
+    m = new(args.input)
+    m["media"] = media_to_dict(media)
+    m["plan"] = {
+        "segment_duration": args.segment_duration,
+        "segment_frames": args.segment_frames,
+        "segments": [seg_to_dict(s) for s in plan],
+    }
+    m["encode"] = {
+        "aomenc_args": aomenc_args,
+        "args_hash": ahash,
+        "workers": args.workers,
+        "threads": threads,
+        "pix_fmt": pix_fmt,
+        "strict": args.strict_seek,
+        "deinterlace": deinterlace,
+        "allow_cfr_convert": args.allow_cfr_convert,
+        "infer_color": args.infer_color_metadata,
+        "max_retries": args.max_retries,
+    }
+    m["segments"] = [
+        {
+            "index": i,
+            "status": "pending",
+            "ivf": None,
+            "size": None,
+            "sha256": None,
+            "exit_code": None,
+            "error": "",
+            "encode_seconds": None,
+            "encoded_at": None,
+        }
+        for i in range(len(plan))
+    ]
+    save(manifest_path, m)
+    return m
+
+
+def reconcile(manifest_path, m, segments_dir):
+    changed = False
+    for s in m["segments"]:
+        if s["status"] == "done":
+            ivf = s.get("ivf")
+            p = os.path.join(segments_dir, ivf) if ivf else None
+            ok = bool(p) and os.path.exists(p)
+            if ok:
+                ok = os.path.getsize(p) == s.get("size")
+            if ok and s.get("sha256"):
+                ok = sha256_file(p) == s["sha256"]
+            if not ok:
+                print(f"warning: segment {s['index']} is incomplete/corrupt; will re-encode")
+                s["status"] = "pending"
+                s["ivf"] = None
+                s["size"] = None
+                s["sha256"] = None
+                s["exit_code"] = None
+                s["error"] = ""
+                s["encode_seconds"] = None
+                s["encoded_at"] = None
+                if p and os.path.exists(p):
+                    os.remove(p)
+                changed = True
+        elif s["status"] == "failed" or s["status"] == "running":
+            s["status"] = "pending"
+            s["error"] = ""
+            changed = True
+    if changed:
+        save(manifest_path, m)
+    return m
+
+
+def run(args):
+    if not args.input:
+        raise ConfigError("no input file given (see --help)")
+    if not os.path.exists(args.input):
+        raise ConfigError(f"input file not found: {args.input}")
+    if not os.path.isfile(args.input):
+        raise ConfigError(f"input is not a regular file: {args.input}")
+    if args.workers < 1:
+        raise ConfigError("--workers must be >= 1")
+    if args.segment_frames is not None and args.segment_frames < 1:
+        raise ConfigError("--segment-frames must be >= 1")
+    if args.segment_duration is not None and args.segment_duration <= 0:
+        raise ConfigError("--segment-duration must be > 0")
+    if args.segment_frames is not None and args.segment_duration is not None:
+        raise ConfigError("use either --segment-duration or --segment-frames, not both")
+
+    ffmpeg = which_or("ffmpeg", args.ffmpeg)
+    ffprobe = which_or("ffprobe", args.ffprobe)
+    aomenc = which_or("aomenc", args.aomenc)
+
+    output = args.output
+    if not output:
+        base = os.path.splitext(os.path.basename(args.input))[0]
+        output = os.path.join(os.path.dirname(os.path.abspath(args.input)), base + ".av1.mkv")
+    if os.path.abspath(output) == os.path.abspath(args.input):
+        raise ConfigError("output file must not be the same as the input file")
+    out_dir = os.path.dirname(os.path.abspath(output))
+    if not os.path.isdir(out_dir):
+        raise ConfigError(f"output directory does not exist: {out_dir}")
+    container = args.container or ("webm" if output.lower().endswith(".webm") else "mkv")
+    workdir = args.workdir or (os.path.splitext(output)[0] + ".work")
+    segments_dir = os.path.join(workdir, "segments")
+    logs_dir = os.path.join(workdir, "logs")
+    manifest_path = os.path.join(workdir, "manifest.json")
+
+    if not args.quiet:
+        print(f"ffmpeg : {ffmpeg}")
+        print(f"ffprobe: {ffprobe}")
+        print(f"aomenc : {aomenc}")
+        print(f"input  : {args.input}")
+        print(f"output : {output}")
+
+    media = probe_input(ffprobe, args.input)
+    if not args.quiet:
+        print(f"video  : {media.video_codec} {media.width}x{media.height} {media.pix_fmt} "
+              f"{media.fps} fps")
+
+    if args.fast_count:
+        if media.nb_frames and media.nb_frames > 0:
+            frame_count = media.nb_frames
+            media.vfr = media.avg_frame_rate != media.r_frame_rate
+            print(f"using container frame count {frame_count} (--fast-count)")
+        else:
+            print("warning: container has no frame count; decoding to count frames")
+            frame_count = count_frames(ffprobe, args.input)
+            media.vfr = False
+    else:
+        frame_count, vfr = analyze_frames(ffprobe, args.input)
+        media.frame_count = frame_count
+        media.vfr = vfr
+
+    if media.vfr and not args.allow_cfr_convert:
+        raise ConfigError(
+            "input appears to be variable frame rate (VFR); aomenc encodes constant "
+            "frame rate only and re-timing would slightly change duration. Re-run with "
+            "--allow-cfr-convert to proceed."
+        )
+    if media.vfr:
+        print("warning: input is VFR; segments are computed from the average frame rate "
+              "and video will be re-timed to constant frame rate")
+
+    media.frame_count = frame_count
+    if frame_count <= 0:
+        raise ConfigError("input has no decodable frames")
+
+    aomenc_args, has_threads, bit_depth = collect_aomenc_args(args)
+    pix_fmt, depth, note = resolve_pix_fmt(media.pix_fmt, bit_depth)
+    if note:
+        print("warning: " + note)
+
+    deinterlace = media.field_order not in ("progressive", "unknown", "undetermined")
+    if deinterlace:
+        print("warning: input is interlaced; will deinterlace with yadif during extraction")
+
+    if args.threads is not None and args.threads < 0:
+        raise ConfigError("--threads must be >= 0")
+    threads = args.threads
+    if threads is None and not has_threads:
+        threads = max(1, (os.cpu_count() or 1) // args.workers)
+        if not args.quiet:
+            print(f"aomenc threads per worker: {threads} (auto)")
+    elif threads is None and has_threads:
+        if not args.quiet:
+            print("aomenc threads: controlled by --aomenc-args")
+    elif args.threads is not None and has_threads:
+        print("warning: --threads ignored because --aomenc-args contains --threads")
+
+    seg_duration = args.segment_duration if args.segment_duration is not None else 60.0
+    plan = plan_segments(frame_count, media.fps, seg_duration, args.segment_frames)
+    if not args.quiet:
+        print(f"segments: {len(plan)}  frames per segment: "
+              f"{plan[0].frames if plan else 0}")
+
+    try:
+        free = shutil.disk_usage(os.path.dirname(os.path.abspath(workdir)) or ".").free
+        if free < media.size * 2:
+            print("warning: free disk space is low relative to input size "
+                  f"({free // (1024 * 1024)} MiB free)")
+    except OSError:
+        pass
+
+    if args.infer_color_metadata:
+        inject = infer_color_args(media, aomenc_args)
+        if inject:
+            aomenc_args = list(aomenc_args) + inject
+            print("injected color metadata: " + " ".join(inject))
+
+    encode_cfg = {
+        "aomenc_args": aomenc_args,
+        "threads": threads,
+        "pix_fmt": pix_fmt,
+        "strict": args.strict_seek,
+        "deinterlace": deinterlace,
+        "plan": [[s.start_frame, s.end_frame] for s in plan],
+    }
+    ahash = args_hash(encode_cfg)
+
+    if os.path.exists(manifest_path) and not args.fresh:
+        try:
+            m = load(manifest_path)
+        except (ValueError, OSError, KeyError) as e:
+            print(f"warning: cannot read existing manifest ({e}); starting fresh")
+            m = fresh_manifest(args, manifest_path, workdir, segments_dir, logs_dir,
+                               media, plan, aomenc_args, ahash, threads, pix_fmt,
+                               deinterlace)
+        else:
+            if compatible(m, args.input, ahash, plan):
+                m = reconcile(manifest_path, m, segments_dir)
+                resumed = sum(1 for s in m["segments"] if s["status"] == "done")
+                if not args.quiet:
+                    print(f"resuming: {resumed}/{len(plan)} segments already completed")
+            else:
+                print("warning: input or configuration changed; restarting encoding")
+                m = fresh_manifest(args, manifest_path, workdir, segments_dir, logs_dir,
+                                   media, plan, aomenc_args, ahash, threads, pix_fmt,
+                                   deinterlace)
+    else:
+        m = fresh_manifest(args, manifest_path, workdir, segments_dir, logs_dir,
+                           media, plan, aomenc_args, ahash, threads, pix_fmt,
+                           deinterlace)
+
+    cfg = EncodeConfig(
+        ffmpeg=ffmpeg,
+        ffprobe=ffprobe,
+        aomenc=aomenc,
+        input=os.path.abspath(args.input),
+        segments_dir=segments_dir,
+        logs_dir=logs_dir,
+        strict=args.strict_seek,
+        deinterlace=deinterlace,
+        pix_fmt=pix_fmt,
+        aomenc_args=aomenc_args,
+        has_threads_arg=has_threads,
+        threads=threads,
+        max_retries=args.max_retries,
+        workers=args.workers,
+        sar=media.sar,
+        width=media.width,
+        height=media.height,
+        fps=media.fps,
+    )
+    cfg.stop_event = threading.Event()
+    cfg.save_manifest = lambda: save(manifest_path, m)
+
+    if not args.quiet:
+        print(f"encoding {len(plan)} segments with {args.workers} workers...")
+    progress = Progress(enabled=not args.quiet)
+    jm = JobManager(cfg, m, plan, progress)
+    stats = jm.run()
+
+    not_done = [s for s in m["segments"] if s["status"] != "done"]
+    if not_done:
+        failed = [s for s in m["segments"] if s["status"] == "failed"]
+        print("ENCODING FAILED", file=sys.stderr)
+        for s in failed:
+            print(f"  segment {s['index']}: {s.get('error', '')[:300]}", file=sys.stderr)
+        pending = sum(1 for s in m["segments"] if s["status"] == "pending")
+        if pending:
+            print(f"  {pending} segment(s) left pending", file=sys.stderr)
+        print("re-run the same command to resume; completed segments are kept.", file=sys.stderr)
+        print(f"work directory kept: {workdir}", file=sys.stderr)
+        return 1
+
+    if not args.quiet:
+        print(f"encoding finished in {stats['frames_done']} frames; muxing...")
+    try:
+        mux(cfg, m, output, container)
+    except MuxError as e:
+        print(f"mux error: {e}", file=sys.stderr)
+        m["final"] = {"status": "failed", "output": output, "error": str(e)}
+        save(manifest_path, m)
+        return 1
+
+    if not args.no_verify:
+        if not args.quiet:
+            print("validating output...")
+        report = verify_output(cfg, media, output, container)
+        if not args.quiet:
+            for c in report["checks"]:
+                status = "ok  " if c["ok"] else "FAIL"
+                print(f"  {status} {c['name']}: {c['detail']}")
+        if not report["ok"]:
+            print("VALIDATION FAILED", file=sys.stderr)
+            m["final"] = {"status": "failed", "output": output, "error": "validation failed"}
+            save(manifest_path, m)
+            return 1
+    else:
+        print("skipping validation (--no-verify)")
+
+    m["final"] = {"status": "done", "output": output, "error": ""}
+    save(manifest_path, m)
+    if not args.keep_temp:
+        shutil.rmtree(workdir, ignore_errors=True)
+    print(f"done: {output}")
+    return 0
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    if args.check_env:
+        return check_env(args)
+    try:
+        return run(args)
+    except ConfigError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    except MediaError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    except MuxError as e:
+        print(f"mux error: {e}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("\ninterrupted by user", file=sys.stderr)
+        return 130

@@ -1,0 +1,92 @@
+"""Output validation with ffprobe + full decode."""
+
+from __future__ import annotations
+
+import json
+
+from .util import parse_fraction, run_capture
+
+
+def _count_framecrc_lines(out):
+    n = 0
+    for line in out.decode("utf-8", "replace").splitlines():
+        line = line.strip()
+        if line and line[0].isdigit():
+            n += 1
+    return n
+
+
+def verify_output(cfg, media, out, container):
+    report = {"ok": False, "checks": []}
+
+    def check(name, ok, detail):
+        report["checks"].append({"name": name, "ok": bool(ok), "detail": str(detail)})
+        return ok
+
+    rc, o, e = run_capture(
+        [cfg.ffprobe, "-v", "error", "-print_format", "json",
+         "-show_streams", "-show_format", out]
+    )
+    if rc != 0:
+        check("probe", False, e.decode("utf-8", "replace").strip() or f"rc={rc}")
+        return report
+    data = json.loads(o.decode("utf-8", "replace"))
+    fmt = data.get("format", {})
+    streams = data.get("streams", [])
+
+    expected_container = {"mkv": "matroska", "webm": "webm"}
+    check("container", expected_container[container] in (fmt.get("format_name") or ""),
+          fmt.get("format_name") or "?")
+
+    videos = [s for s in streams if s.get("codec_type") == "video"]
+    audios = [s for s in streams if s.get("codec_type") == "audio"]
+    if not videos:
+        check("video_stream", False, "no video stream")
+        return report
+    v = videos[0]
+    check("codec", v.get("codec_name") == "av1", v.get("codec_name") or "?")
+    check("dimensions", (v.get("width"), v.get("height")) == (media.width, media.height),
+          f"{v.get('width')}x{v.get('height')} vs {media.width}x{media.height}")
+    ofps = parse_fraction(v.get("avg_frame_rate"))
+    if ofps and media.fps and media.fps > 0:
+        diff = abs(float(ofps) - float(media.fps)) / float(media.fps)
+        check("frame_rate", diff < 0.01, f"{v.get('avg_frame_rate')} vs {media.fps}")
+    else:
+        check("frame_rate", False, f"cannot parse fps {v.get('avg_frame_rate')!r}")
+
+    check("audio_count", len(audios) == len(media.audio),
+          f"{len(audios)} streams vs {len(media.audio)} expected")
+    for i, (a, src) in enumerate(zip(audios, media.audio)):
+        try:
+            sr_ok = int(a.get("sample_rate") or 0) == src.sample_rate
+            ch_ok = int(a.get("channels") or 0) == src.channels
+        except (ValueError, TypeError):
+            sr_ok = ch_ok = False
+        check(f"audio_{i}", sr_ok and ch_ok,
+              f"{a.get('codec_name')} {a.get('sample_rate')}/{a.get('channels')} "
+              f"vs {src.codec} {src.sample_rate}/{src.channels}")
+
+    rc, o, e = run_capture(
+        [cfg.ffmpeg, "-v", "error", "-i", out, "-map", "0:v:0", "-f", "framecrc", "-"]
+    )
+    n = _count_framecrc_lines(o)
+    check("decode_and_frame_count", rc == 0 and n == media.frame_count,
+          f"decoded {n} frames, expected {media.frame_count} (rc={rc})")
+
+    odur = None
+    try:
+        odur = float(fmt.get("duration") or 0)
+    except (ValueError, TypeError):
+        pass
+    if odur and media.frame_count > 0 and media.fps > 0:
+        expected = media.frame_count / float(media.fps)
+        tol = max(1.5 / float(media.fps), 0.05)
+        check("duration", abs(odur - expected) <= tol,
+              f"{odur:.4f} vs {expected:.4f} (tol {tol:.4f})")
+    else:
+        check("duration", False, f"cannot compare durations ({odur!r}, frames={media.frame_count})")
+
+    report["ok"] = all(c["ok"] for c in report["checks"])
+    report["frame_count"] = n
+    report["duration"] = odur
+    return report
