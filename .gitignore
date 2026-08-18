@@ -6,5 +6,10 @@ aomenc.exe
 *.exe
 *.m2ts
 *.ts
+build/
+dist/
+*.egg-info/
+*.work/
+output.mkv
 
 

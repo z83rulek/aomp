@@ -31,21 +31,61 @@
 
 ## 安裝
 
-不需要安裝 — 把 `aomp/` 目錄複製到任何地方即可執行：
+三種使用方式，差別只在「要不要安裝」與「能不能直接打 `aomp`」：
+
+### 方式 A：免安裝（推薦，離線可用）
+
+不需要安裝 — 把 `aomp/` 目錄（或整個專案）複製到目標機器，在**專案根目錄**執行：
 
 ```bash
-# 從專案根目錄執行
+# Linux / macOS（Python 指令名是 python3）
 python3 -m aomp --help
 
-# 或使用隨附的 launcher
-./bin/aomp --help
+# Windows（Python 指令名是 python）
+python -m aomp --help
+```
 
-# 或選擇性地安裝為套件（需能存取 PyPI；離線使用者跳過這步）
+`-m aomp` 的意思是「由 Python 在**目前目錄**尋找 `aomp` 套件並執行」，因此必須在
+專案根目錄執行。未安裝時**不能**直接打裸指令 `aomp`（shell 找不到）。
+
+### 方式 B：安裝為套件（裝完可任意目錄打 `aomp`，需 PyPI）
+
+```bash
 pip install .
 ```
 
-離線部署：把整個專案（或只要 `aomp/`）複製到目標機器即可。二進位檔不在 PATH 時，
-用 `--ffmpeg`、`--ffprobe`、`--aomenc` 指定路徑。
+pip 會產生一支 `aomp` 執行檔（Windows 在 Python 的 `Scripts\aomp.exe`；Linux 在
+`~/.local/bin/aomp` 等 PATH 目錄），之後**在任何目錄**都能直接：
+
+```bash
+aomp --help
+```
+
+- 需要連 PyPI（下載 setuptools）；離線機器請用方式 A。
+- 修改程式碼後重跑 `pip install .` 即可更新已安裝的版本。
+
+### 方式 C：launcher（僅 Linux / macOS / Git Bash / WSL）
+
+`bin/aomp` 是一支 bash script，內部等同於 `python3 -m aomp`（自動設好 PYTHONPATH），
+需在專案根目錄執行：
+
+```bash
+./bin/aomp --help
+```
+
+Windows 的 cmd/PowerShell **不能**執行它（沒有 bash）。
+
+### OS 差異速查
+
+| 動作 | Linux / macOS | Windows（cmd/PowerShell） |
+|---|---|---|
+| Python 指令名 | `python3` | `python` |
+| 免安裝執行（方式 A） | `python3 -m aomp ...`（專案根目錄） | `python -m aomp ...`（專案根目錄） |
+| launcher（方式 C） | `./bin/aomp ...` | ✗ 不可用 |
+| `pip install .` 後（方式 B） | 任意目錄 `aomp ...` | 任意目錄 `aomp ...` |
+
+離線部署：把整個專案（或只要 `aomp/`）複製到目標機器即可（方式 A）。二進位檔不在
+PATH 時，用 `--ffmpeg`、`--ffprobe`、`--aomenc` 指定路徑。
 
 ---
 

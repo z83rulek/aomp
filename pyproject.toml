@@ -9,5 +9,8 @@ description = "Parallel aomenc (AV1) video encoder with frame-accurate segmentat
 requires-python = ">=3.9"
 license = { text = "MIT" }
 
+[project.scripts]
+aomp = "aomp.cli:main"
+
 [tool.setuptools]
 packages = ["aomp"]
