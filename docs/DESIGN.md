@@ -54,10 +54,13 @@ util.py       共用工具（subprocess、sha256、kill、atomic write）
 
 ```
 ffmpeg -hide_banner -loglevel error -nostdin
-       -ss <start_time> -i INPUT -frames:v <N> -an -sn -dn
+       -ss <keyframe_time> -i INPUT -ss <residual> -frames:v <N> -an -sn -dn
        [-vf yadif] -pix_fmt <fmt> -strict -1 -f yuv4mpegpipe -
        | aomenc [--y4m] - --ivf -o seg_XXXXXX.ivf.part <user args> [--threads=N]
 ```
+
+`<keyframe_time>` 是 ≤ `<start_time>` 最近的 keyframe 時間，`<residual>` 是兩者之差；
+keyframe 清單由 ffprobe packet 掃描取得（見 §2.2）。
 
 **`--aomenc-input file` 模式**：對「good 模式吃 stdin 會當機」的 build，改為先寫
 暫存 `.y4m` 檔再餵給 aomenc（見 §4）。工具會自動偵測這類 crash 並 fallback（見 §4），
@@ -68,11 +71,18 @@ ffmpeg -hide_banner -loglevel error -nostdin
 - **權威 frame 數**：`ffprobe -count_frames` 完整 decode 一次，得到 `nb_read_frames`。
 - **切割邊界**：以 **frame index** 為單位（`[start_frame, end_frame)`），不依賴粗略時間切割。
   `frames_per_segment = round(fps × segment_duration)`，最後一段取餘數。
-- **`-ss` 前綴 seek**：ffmpeg 對 re-encode 輸出會先 seek 到最近的 keyframe 再向前 decode，
-  在 `-ss`（input seeking）+ `-frames:v <N>` 下是 frame-accurate 的（實測 240/240 frame 逐段 80/80/80）。
-- **安全網**：最終驗證會完整 decode 輸出並比對 frame 數；任何病態 container 造成的
-  mis-seek 都會讓驗證失敗（而非默默產出錯誤檔案）。另有 `--strict-seek`
-  （decode-from-start）作為最保守選項。
+- **keyframe + residual seek**：快速 seek 到「目標時間前最近的 keyframe」，
+  再用 output-side `-ss <residual>` 從 keyframe 向前 decode 並丟棄到精確 frame。
+  純 input seeking（`-ss` 在 `-i` 之前）在部分串流（m2ts 的 open-GOP / 非 IDR
+  keyframe，H.264 B-frame 用 temporal-direct 參考）上不 frame-accurate：
+  ffmpeg 會整段跳過「參考畫面不完整」的 frame 並重複第一個可解碼 frame 填補 PTS 間隙，
+  造成輸出每段 segment 開頭約 16 frame 的凍結（frame 數不變但內容重複，驗證不會抓到）。
+  aomp 以 `ffprobe -show_entries packet=pts_time,flags` 一次 container 掃描取得
+  keyframe 列表（不需 decode），找不到時才退回純 input seeking；`--strict-seek`
+  （decode-from-start）仍是最保守選項。
+- **安全網**：最終驗證會完整 decode 輸出並比對 frame 數；frame 數相符可擋住
+  mis-seek 造成的缺幀，但**無法**擋住「重複+缺幀數量相等」的凍結型損壞——
+  這類損壞由上述 keyframe+residual seek 在源頭解決。
 - **VFR 不允許默默轉換**：VFR 輸入預設拒絕（exit 2 + 明確訊息），除非 `--allow-cfr-convert`。
 
 ### 2.3 VFR 偵測
@@ -163,6 +173,7 @@ ffmpeg -hide_banner -loglevel error -nostdin
 | interlaced | 自動 yadif，frame 數不變 |
 | `--strict-seek` | frame 數精確 |
 | 30 segments × 8 workers 壓力 | 150/150 frame 精確，無 race |
+| open-GOP / 非 IDR keyframe（真實 m2ts，24fps 2207 frame） | 每 48 frame 邊界 frame-accurate，無重複/掉幀（keyframe+residual seek） |
 | `--check-env` / `--help` | 正常 |
 | 參數驗證（`-o`、3-pass、positional） | 明確拒絕（exit 2） |
 | aomenc-args quoting（含空格/等號/短參數） | 正確傳遞 |

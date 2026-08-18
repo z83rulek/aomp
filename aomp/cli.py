@@ -11,7 +11,8 @@ import threading
 from . import __version__
 from .encode import EncodeConfig, JobManager
 from .manifest import args_hash, compatible, load, new, save
-from .media import MediaError, analyze_frames, count_frames, probe_input, resolve_pix_fmt
+from .media import (MediaError, analyze_frames, count_frames, keyframe_times,
+                    probe_input, resolve_pix_fmt)
 from .mux import MuxError, mux
 from .progress import Progress
 from .segment import plan_segments
@@ -483,6 +484,8 @@ def run(args):
     if frame_count <= 0:
         raise ConfigError("input has no decodable frames")
 
+    _, keyframes = keyframe_times(ffprobe, args.input)
+
     aomenc_args, has_threads, bit_depth, passes = collect_aomenc_args(args)
     pix_fmt, depth, note = resolve_pix_fmt(media.pix_fmt, bit_depth)
     if note:
@@ -557,6 +560,7 @@ def run(args):
         "y4m": y4m_input,
         "file_input": file_input,
         "passes": passes,
+        "keyframes": keyframes,
         "plan": [[s.start_frame, s.end_frame] for s in plan],
     }
     ahash = args_hash(encode_cfg)
@@ -610,6 +614,7 @@ def run(args):
         width=media.width,
         height=media.height,
         fps=media.fps,
+        keyframes=keyframes,
     )
     cfg.stop_event = threading.Event()
     cfg.save_manifest = lambda: save(manifest_path, m)

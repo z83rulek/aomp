@@ -14,6 +14,7 @@ import tempfile
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
 STUB_PY = os.path.join(ROOT, "tests", "stub_aomenc.py")
 FFMPEG = "ffmpeg"
 FFPROBE = "ffprobe"
@@ -426,6 +427,63 @@ def test_file_input_mode(tmp):
     check("file_mode_cleans_y4m", leftover == [], str(leftover))
 
 
+def test_seek_command_construction(tmp):
+    """Non-strict extraction must seek to the keyframe and discard the residual
+    via output-side -ss, not plain input seeking (which is not frame-accurate on
+    streams with open-GOP keyframes)."""
+    from fractions import Fraction
+
+    from aomp.encode import build_ffmpeg_cmd
+    from aomp.segment import Segment
+
+    class Cfg:
+        pass
+
+    cfg = Cfg()
+    cfg.ffmpeg = "ffmpeg"
+    cfg.input = "in.mkv"
+    cfg.strict = False
+    cfg.deinterlace = False
+    cfg.pix_fmt = "yuv420p"
+    cfg.y4m_input = True
+    cfg.file_input = False
+    cfg.chroma = "420"
+    cfg.width = 320
+    cfg.height = 180
+    cfg.bit_depth = 8
+    cfg.fps = Fraction(24000, 1001)
+    cfg.passes = 1
+    cfg.aomenc_args = []
+    cfg.has_threads_arg = True
+    cfg.threads = None
+    cfg.aomenc = "aomenc"
+    cfg.aomenc_has_y4m_flag = True
+
+    seg = Segment(index=1, start_frame=48, end_frame=96, start_time=2.002,
+                  frames=48, duration=2.002)
+
+    cfg.keyframes = [0.0, 1.001, 1.5432, 2.6276]
+    cmd = build_ffmpeg_cmd(cfg, seg)
+    check("seek_keyframe_before_i", "-ss" in cmd and cmd[cmd.index("-ss") + 1] == "1.543200000",
+          " ".join(cmd))
+    check("seek_residual_after_i",
+          cmd.index("-i") < cmd.index("-ss", cmd.index("-i")),
+          " ".join(cmd))
+
+    cfg.keyframes = None
+    cmd = build_ffmpeg_cmd(cfg, seg)
+    check("seek_plain_fallback",
+          cmd.index("-ss") < cmd.index("-i") and "-ss" not in cmd[cmd.index("-i"):],
+          " ".join(cmd))
+
+    cfg.keyframes = [0.0, 1.001, 1.5432, 2.6276]
+    cfg.strict = True
+    cmd = build_ffmpeg_cmd(cfg, seg)
+    check("seek_strict_unchanged",
+          cmd.index("-i") < cmd.index("-ss") and cmd[cmd.index("-ss") + 1] == "2.002000000",
+          " ".join(cmd))
+
+
 def test_bluray_pcm_to_opus(tmp):
     """pcm_bluray audio (cannot be stream-copied into mkv) must be converted to Opus."""
     inp = os.path.join(tmp, "in_blu.m2ts")
@@ -467,7 +525,7 @@ def main():
         test_input_change_invalidates, test_vfr_rejected_and_convert,
         test_sar_preserved, test_aomenc_args_passthrough, test_raw_input_mode,
         test_forced_y4m_sniffing, test_twopass_shortopts, test_file_input_mode,
-        test_bluray_pcm_to_opus,
+        test_seek_command_construction, test_bluray_pcm_to_opus,
     ]
     t0 = time.time()
     for t in tests:

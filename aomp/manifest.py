@@ -31,6 +31,7 @@ def args_hash(encode_cfg):
             "deinterlace": encode_cfg.get("deinterlace"),
             "y4m": encode_cfg.get("y4m"),
             "passes": encode_cfg.get("passes"),
+            "seek": "keyframe" if encode_cfg.get("keyframes") else "plain",
             "plan": encode_cfg.get("plan"),
         },
         sort_keys=True,

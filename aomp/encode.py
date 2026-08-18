@@ -30,13 +30,33 @@ def seg_input_file(cfg, idx):
     return os.path.join(cfg.segments_dir, f"seg_{idx:06d}.y4m")
 
 
+def _seek_key(cfg, start_time):
+    """Largest keyframe time <= start_time (with float tolerance), else 0."""
+    best = 0.0
+    for k in (getattr(cfg, "keyframes", None) or []):
+        if k <= start_time + 1e-6 and k > best:
+            best = k
+    return best
+
+
 def build_ffmpeg_cmd(cfg, seg):
     cmd = [cfg.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin"]
-    if not cfg.strict:
-        cmd += ["-ss", format_time(seg.start_time)]
-    cmd += ["-i", cfg.input]
     if cfg.strict:
+        cmd += ["-i", cfg.input]
         cmd += ["-ss", format_time(seg.start_time)]
+    elif getattr(cfg, "keyframes", None):
+        # Fast keyframe seek + output-side residual discard. Plain input
+        # seeking (-ss before -i) is not frame-accurate for streams whose
+        # keyframes are non-IDR / open-GOP (drops frames and duplicates the
+        # first decodable frame, causing periodic freeze in the output).
+        kf = _seek_key(cfg, seg.start_time)
+        cmd += ["-ss", format_time(kf)]
+        cmd += ["-i", cfg.input]
+        if seg.start_time - kf > 1e-9:
+            cmd += ["-ss", format_time(seg.start_time - kf)]
+    else:
+        cmd += ["-ss", format_time(seg.start_time)]
+        cmd += ["-i", cfg.input]
     cmd += ["-frames:v", str(seg.frames), "-an", "-sn", "-dn"]
     if cfg.deinterlace:
         cmd += ["-vf", "yadif"]

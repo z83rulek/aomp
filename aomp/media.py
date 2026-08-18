@@ -148,6 +148,42 @@ def probe_input(ffprobe, path):
     )
 
 
+def keyframe_times(ffprobe, path):
+    """Return (video_start_time, [relative keyframe times in seconds]).
+
+    Container-level packet scan (no decode). Relative to the video stream's
+    start time, matching the coordinate ffmpeg's input `-ss` uses. Returns
+    ([], start) when keyframes cannot be determined; callers then fall back
+    to plain input seeking.
+    """
+    cmd = [
+        ffprobe, "-v", "error", "-select_streams", "v:0",
+        "-show_entries", "stream=start_time:packet=pts_time,flags",
+        "-of", "json", path,
+    ]
+    rc, out, err = run_capture(cmd)
+    if rc != 0:
+        return 0.0, []
+    data = json.loads(out.decode("utf-8", "replace"))
+    start = 0.0
+    streams = data.get("streams") or []
+    if streams and streams[0].get("start_time"):
+        try:
+            start = float(streams[0]["start_time"])
+        except (ValueError, TypeError):
+            start = 0.0
+    kfs = []
+    for p in data.get("packets", []):
+        if "K" not in (p.get("flags") or ""):
+            continue
+        try:
+            pts = float(p["pts_time"])
+        except (KeyError, ValueError, TypeError):
+            continue
+        kfs.append(pts - start)
+    return start, kfs
+
+
 def count_frames(ffprobe, path):
     cmd = [
         ffprobe, "-v", "error", "-count_frames",
