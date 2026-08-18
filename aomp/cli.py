@@ -98,12 +98,12 @@ def parse_args(argv):
     p.add_argument("--threads", type=int, default=None,
                    help="aomenc threads per worker (default: cpu_count // workers)")
     p.add_argument("--aomenc-input", choices=("auto", "y4m", "raw", "file"), default="auto",
-                   help="how to feed video to aomenc: auto (default) uses --y4m when the "
-                        "build supports it, otherwise raw planar input; y4m forces the Y4M "
-                        "pipe (relying on stdin auto-detection when --y4m is unavailable); "
-                        "raw forces raw planar input; file writes each segment to a temp "
-                        "Y4M file (needed by builds that crash when reading from stdin, "
-                        "e.g. good-quality mode of some Windows aomenc)")
+                   help="how to feed video to aomenc: auto (default) feeds Y4M (magic "
+                        "auto-detected by modern builds), as a pipe on Linux/macOS and as "
+                        "per-segment temp files on Windows (some Windows builds crash on "
+                        "stdin in good-quality mode); y4m forces the Y4M pipe (relying on "
+                        "stdin auto-detection when --y4m is unavailable); raw forces raw "
+                        "planar input; file writes each segment to a temp Y4M file")
     p.add_argument("--strict-seek", action="store_true",
                    help="decode from the start for each segment (slower, maximal seek accuracy)")
     p.add_argument("--keep-temp", action="store_true",
@@ -515,12 +515,20 @@ def run(args):
     elif args.aomenc_input == "raw":
         y4m_input = False
         file_input = False
+        print(f"warning: forcing raw planar input "
+              f"({chroma}, {depth}-bit); Y4M is auto-detected by modern aomenc builds")
     else:
-        y4m_input = aomenc_has_y4m_flag
-        file_input = False
-    if not y4m_input and not file_input:
-        print(f"warning: this aomenc build has no --y4m; feeding raw planar input "
-              f"({chroma}, {depth}-bit) instead")
+        # auto: always feed Y4M. Modern libaom (>= v1.0.0) has no --y4m flag but
+        # auto-detects the YUV4MPEG2 magic on stdin and file alike, so raw planar
+        # input is never needed. On Windows some good-quality aomenc builds crash
+        # on any stdin input (access violation); default to per-segment .y4m files
+        # there so a crash-then-fallback round is not wasted.
+        if not aomenc_has_y4m_flag and os.name == "nt":
+            y4m_input = True
+            file_input = True
+        else:
+            y4m_input = True
+            file_input = False
 
     deinterlace = media.field_order not in ("progressive", "unknown", "undetermined")
     if deinterlace:
@@ -595,7 +603,7 @@ def run(args):
     else:
         m = fresh_manifest(args, manifest_path, workdir, segments_dir, logs_dir,
                            media, plan, aomenc_args, ahash, threads, pix_fmt,
-                           deinterlace)
+                           deinterlace, y4m_input, file_input, passes)
 
     cfg = EncodeConfig(
         ffmpeg=ffmpeg,

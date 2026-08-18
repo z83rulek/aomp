@@ -18,7 +18,8 @@
 - Exit codes: 0 ok, 1 encoding/mux/validation failure (resumable), 2 config/media error (not resumable), 130 Ctrl-C.
 
 ## aomenc quirks (do not "fix")
-- aomenc CLI varies by build; capability is probed at runtime via `aomenc --help`. Some builds (e.g. Windows v3.14.1) lack `--y4m` and crash reading stdin in good-quality mode; aomp auto-falls back to `--aomenc-input file`. Crash = exit code < 0 or >= 0xC0000000 (`cli.py:_crash_like_failures`).
+- aomenc CLI varies by build; capability is probed at runtime via `aomenc --help`. Modern libaom (>= v1.0.0) has **no `--y4m` flag at all** — Y4M input is auto-detected from the `YUV4MPEG2` magic bytes (stdin and file alike). aomp always feeds Y4M.
+- Some Windows builds (e.g. v3.14.1) crash (access violation) reading any stdin input in good-quality mode; file input works. So on Windows `--aomenc-input auto` defaults to per-segment `.y4m` file input; other platforms default to Y4M via stdin. The stdin-crash fallback (`_crash_like_failures` -> `--aomenc-input file`) remains a safety net for forced-stdin or non-Windows cases. Crash = exit code < 0 or >= 0xC0000000 (`cli.py:_crash_like_failures`).
 - Rejected aomenc args (aomp manages them): `-o`/`--output-file`, `--y4m`, `--ivf`, `--obu`, `--limit`, `--pass`, `--fpf`; `--passes=3` unsupported; `--webm` stripped with a warning. VFR input rejected (exit 2) unless `--allow-cfr-convert`.
 - `--fast-count` trusts the container frame count and skips VFR detection — only for confirmed-CFR sources.
 

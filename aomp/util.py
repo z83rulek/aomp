@@ -101,11 +101,12 @@ def ffmpeg_supports_libopus(ffmpeg):
 
 
 def aomenc_supports_y4m(aomenc):
-    """Probe whether this aomenc build accepts --y4m input.
+    """Probe whether this aomenc build still advertises a --y4m flag.
 
-    Some builds (e.g. some Windows aomenc) only accept raw planar input
-    (--i420/--i422/--i444 with --width/--height/--fps). Assume y4m support on
-    probe failure so the common Linux builds keep the current behaviour.
+    Modern libaom (>= v1.0.0) removed --y4m entirely; Y4M input is auto-detected
+    from the YUV4MPEG2 magic bytes (stdin and file alike), so aomp always feeds
+    Y4M. The flag only matters to pass --y4m explicitly on older builds. Assume
+    y4m support on probe failure so unknown builds keep the common behaviour.
     """
     try:
         rc, out, err = run_capture([aomenc, "--help"])

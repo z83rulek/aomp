@@ -169,24 +169,29 @@ stream copy，不做轉換。轉換位元率預設為 `max(64, 最大頻道數 �
 
 ### aomenc 輸入模式
 
-`aomp` 啟動時會執行 `aomenc --help` 偵測該 build 是否支援 `--y4m`，再依
-`--aomenc-input`（預設 `auto`）決定怎麼餵輸入：
+`aomp` 一律用 Y4M 餵給 aomenc。現代 libaom（>= v1.0.0）已移除 `--y4m` flag，
+改為自動偵測輸入的 `YUV4MPEG2` magic（stdin 與檔案皆然），因此不需要 `--y4m`。
+`--aomenc-input`（預設 `auto`）決定怎麼餵：
 
 | 模式 | 行為 |
 |---|---|
-| `auto`（預設） | 有 `--y4m` flag → Y4M pipe；沒有 → raw planar pipe（`--i420/--i422/--i444 --width --height --fps`，pixel format / bit depth / fps 自動帶入） |
-| `y4m` | 強制 Y4M pipe；沒有 flag 時省略 `--y4m`、靠 build 自動嗅探 stdin 的 `YUV4MPEG2` magic |
-| `raw` | 強制 raw planar pipe |
+| `auto`（預設） | Y4M。Linux/macOS → Y4M pipe（stdin，magic 自動偵測）；Windows → 寫暫存 `.y4m` 檔（因為部分 Windows build 的 good 模式吃 stdin 必當機） |
+| `y4m` | 強制 Y4M pipe（stdin）；build 有 `--y4m` 就加，沒有就靠 magic 自動嗅探 |
+| `raw` | 強制 raw planar pipe（`--i420/--i422/--i444 --width --height --fps`）——僅供極老/特殊 build |
 | `file` | 每個 segment 先寫成暫存 `.y4m` 檔再餵給 aomenc（見下方說明） |
 
-**自動 fallback**：某些 aomenc build 在 **good-quality 模式 + stdin 輸入**時會當機
-（例如 Windows 版 aomenc v3.14.1；用檔案輸入則完全正常）。工具偵測到 segment
-以 crash 方式失敗（exit code 異常）時，會**自動切到 `file` 模式**重新編碼失敗的
-segment，並顯示警告。你平常直接 `aomenc input.y4m -o out.webm ...` 的用法不受影響；
-用本工具時它會自己處理。`file` 模式的代價是暫存檔佔磁碟（約等於各 segment 的
-原始大小），可用較短的 `--segment-duration` 控制。
+**Windows 特例**：部分 aomenc build（例如 Windows v3.14.1）在 **good-quality 模式 +
+stdin 輸入**時必當機（access violation），改用檔案輸入則完全正常；`--rt` 模式 +
+stdin 正常。因此 `auto` 在 Windows 上預設走 `file` 模式，避免先 crash 一輪。
 
-兩種/三種模式的 frame-accurate 切割、IVF 輸出、合併與驗證流程完全相同。
+**自動 fallback（安全網）**：若某個 build 吃 stdin 當機（例如你強制
+`--aomenc-input y4m`），工具偵測到 segment 以 crash 方式失敗（exit code 異常）時，
+會**自動切到 `file` 模式**重新編碼失敗的 segment，並顯示警告。你平常直接
+`aomenc input.y4m -o out.webm ...` 的用法不受影響；用本工具時它會自己處理。
+`file` 模式的代價是暫存檔佔磁碟（約等於各 segment 的原始大小），可用較短的
+`--segment-duration` 控制。
+
+各種模式的 frame-accurate 切割、IVF 輸出、合併與驗證流程完全相同。
 
 ---
 
@@ -215,7 +220,8 @@ aomp input.y4m -o output.mkv --workers 4 --segment-duration 60 \
                 --frame-boost=1 --arnr-maxframes=15 --quant-b-adapt=1 \
                 --bias-pct=100"
 
-# 需要暫存 y4m 檔的 build（good 模式吃 stdin 會當機的那種）可手動指定，避免先當一輪
+# 其他平台若要避免「stdin crash → 自動 fallback」多跑一輪可手動指定
+# （Windows 的 auto 已預設 file 模式，不需要加）
 aomp input.y4m -o output.mkv --workers 4 --segment-duration 60 \
   --aomenc-input file \
   --aomenc-args "--cpu-used=8 --end-usage=q --cq-level=40 -b 10 -p 2 ..."
@@ -243,8 +249,9 @@ IVF 檔案存在**且**符合記錄的 size + SHA-256 的 segment 會被略過�
 3. **切割** — segment 是 frame-index 區間（`[start_frame, end_frame)`），
    不會遺失、重複或亂序。
 4. **編碼** — 每個 worker 執行
-   `ffmpeg -ss <start> -i input -frames:v <n> -f yuv4mpegpipe - | aomenc --y4m - --ivf -o seg.ivf …`
-   （無 intermediate raw 檔；Y4M 直接串流）。job 由 queue 依序取得，最多
+   `ffmpeg -ss <start> -i input -frames:v <n> -f yuv4mpegpipe - | aomenc [--y4m] - --ivf -o seg.ivf …`
+   （Linux/macOS 預設無 intermediate raw 檔、Y4M 直接串流；Windows 預設先寫暫存
+   `.y4m` 檔，見「aomenc 輸入模式」）。job 由 queue 依序取得，最多
    `--workers` 個同時執行。
 5. **合併** — `ffmpeg -f concat` 用 `-c copy` 重組 IVF segment（video 從不重新編碼），
    並把 subtitles、chapters、metadata 一起複製進 MKV/WebM。音訊若非 Opus 一律轉為
@@ -324,8 +331,9 @@ aomenc-arg quoting 透傳、Blu-ray PCM 音訊轉 Opus。
 - **Fast count 模式**（`--fast-count`）信任 container 的 frame 數並停用 VFR 偵測；
   只適用於確定是 CFR 的檔案。
 - 工作目錄一次只能由一個執行例使用。
-- 部分 aomenc build 的 good-quality 模式在 **stdin 輸入**時會當機（用檔案輸入正常）；
-  工具會自動 fallback 到 `file` 模式，但代價是暫存檔較大。某些 build 對**極短影片**
-  也可能在 good 模式當機——這與本工具無關（直接跑 aomenc 也一樣）。
+- 部分 aomenc build（Windows 為甚）的 good-quality 模式在 **stdin 輸入**時會當機
+  （用檔案輸入正常）；`auto` 在 Windows 上預設已走 `file` 模式，其他平台若遇到也會
+  自動 fallback，代價是暫存檔較大。某些 build 對**極短影片**也可能在 good 模式當機
+  ——這與本工具無關（直接跑 aomenc 也一樣）。
 - 完整的 `aomenc` CLI（colors、`--threads`、pass 處理）無法在開發機離線完整驗證；
   工具只硬編碼穩定的 aomenc 介面，其餘參數原樣透傳。請先在目標機執行 `aomp --check-env`。

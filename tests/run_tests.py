@@ -374,12 +374,13 @@ def test_aomenc_args_passthrough(tmp):
 
 
 def test_raw_input_mode(tmp):
-    """aomenc builds without --y4m must fall back to raw planar input."""
+    """--aomenc-input raw forces raw planar pipe on a build without --y4m."""
     inp = os.path.join(tmp, "in11.mkv")
     make_input(inp)
     out = os.path.join(tmp, "out11.mkv")
     r = aomp(["--ffmpeg", FFMPEG, "--ffprobe", FFPROBE, "--aomenc", STUB,
-              "-o", out, "--segment-frames", "96", inp],
+              "-o", out, "--segment-frames", "96",
+              "--aomenc-input", "raw", inp],
              extra_env={"AOMP_STUB_NO_Y4M": "1"})
     check("raw_mode_rc", r.returncode == 0, r.stderr[-1500:])
     if r.returncode == 0:
@@ -389,6 +390,32 @@ def test_raw_input_mode(tmp):
         check("raw_mode_codec", "codec_name=av1" in "\n".join(frames))
         audio = probe(out, "a:0").splitlines()
         check("raw_mode_audio", "sample_rate=48000" in "\n".join(audio))
+
+
+def test_auto_input_platform_default(tmp):
+    """auto + a build without --y4m: Windows defaults to per-segment file input
+    (good-quality aomenc crashes on stdin there), other platforms to
+    Y4M-via-stdin (magic auto-detection)."""
+    inp = os.path.join(tmp, "in_auto.mkv")
+    make_input(inp)
+    out = os.path.join(tmp, "out_auto.mkv")
+    r = aomp(["--ffmpeg", FFMPEG, "--ffprobe", FFPROBE, "--aomenc", STUB,
+              "-o", out, "--segment-frames", "96", "--keep-temp", inp],
+             extra_env={"AOMP_STUB_NO_Y4M": "1"})
+    check("auto_platform_rc", r.returncode == 0, r.stderr[-1500:])
+    if r.returncode == 0:
+        frames = probe(out).splitlines()
+        check("auto_platform_frames", "nb_read_frames=288" in "\n".join(frames),
+              "\n".join(frames))
+        enc = manifest_of(os.path.splitext(out)[0] + ".work")["encode"]
+        if os.name == "nt":
+            check("auto_windows_file_input",
+                  enc.get("file_input") is True and enc.get("y4m") is True,
+                  str(enc))
+        else:
+            check("auto_linux_stdin_y4m",
+                  enc.get("file_input") is False and enc.get("y4m") is True,
+                  str(enc))
 
 
 def test_forced_y4m_sniffing(tmp):
@@ -563,7 +590,7 @@ def main():
         test_input_change_invalidates, test_vfr_rejected_and_convert,
         test_sar_preserved, test_aomenc_args_passthrough, test_raw_input_mode,
         test_forced_y4m_sniffing, test_twopass_shortopts, test_file_input_mode,
-        test_seek_command_construction, test_bluray_pcm_to_opus,
+        test_auto_input_platform_default, test_seek_command_construction, test_bluray_pcm_to_opus,
         test_audio_args_bitrate, test_audio_bitrate_option,
     ]
     t0 = time.time()

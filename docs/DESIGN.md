@@ -47,7 +47,7 @@ util.py       共用工具（subprocess、sha256、kill、atomic write）
 | 方案 | 缺點 | 結論 |
 |---|---|---|
 | A. 先切出 intermediate segment 檔（Y4M/raw） | 1080p 約 60 MB/s，2 小時影片的暫存檔非常大；disk I/O 成為瓶頸 | 預設捨棄 |
-| B. **FFmpeg pipe → aomenc** | 部分 aomenc build 的 good 模式吃 stdin 會當機 | **預設採用**：無中間 raw 檔；resume 用「IVF 存在 + size + SHA-256」判斷；失敗只需重跑單一 segment |
+| B. **FFmpeg pipe → aomenc** | 部分 aomenc build（以 Windows 為甚）的 good 模式吃 stdin 會當機 | **預設採用**：無中間 raw 檔；Windows 上自動改用 file 模式（§4），Linux/macOS 走 Y4M stdin；resume 用「IVF 存在 + size + SHA-256」判斷；失敗只需重跑單一 segment |
 | C. 直接餵 MKV segment 給 aomenc | aomenc 不吃 MKV（只吃 Y4M/raw） | 不可行 |
 
 每個 segment 的預設命令（Y4M pipe 版）：
@@ -62,9 +62,10 @@ ffmpeg -hide_banner -loglevel error -nostdin
 `<keyframe_time>` 是 ≤ `<start_time>` 最近的 keyframe 時間，`<residual>` 是兩者之差；
 keyframe 清單由 ffprobe packet 掃描取得（見 §2.2）。
 
-**`--aomenc-input file` 模式**：對「good 模式吃 stdin 會當機」的 build，改為先寫
-暫存 `.y4m` 檔再餵給 aomenc（見 §4）。工具會自動偵測這類 crash 並 fallback（見 §4），
-因此一般使用者不需要手動指定。
+**`--aomenc-input file` 模式**：對「good 模式吃 stdin 會當機」的 build（Windows 為甚），
+預設（`auto`）改為先寫暫存 `.y4m` 檔再餵給 aomenc（見 §4）。Linux/macOS 預設走
+Y4M pipe（stdin，靠 magic 自動偵測）。仍有 build 吃 stdin 當機時，工具會偵測 crash
+並自動 fallback 到 file 模式（見 §4），因此一般使用者不需要手動指定。
 
 ### 2.2 Frame-accurate 切割
 
@@ -179,16 +180,18 @@ keyframe 清單由 ffprobe packet 掃描取得（見 §2.2）。
 | 參數驗證（`-o`、3-pass、positional） | 明確拒絕（exit 2） |
 | aomenc-args quoting（含空格/等號/短參數） | 正確傳遞 |
 | 2-pass + 短參數（`-w/-h/-t/-b/-p`）+ `--webm` 剝除 | 288/288 frame |
-| raw 輸入模式（`AOMP_STUB_NO_Y4M=1`） | 288/288 frame、AV1、audio 保留 |
+| raw 輸入模式（`--aomenc-input raw` + `AOMP_STUB_NO_Y4M=1`） | 288/288 frame、AV1、audio 保留 |
 | y4m 嗅探（`--aomenc-input y4m`） | 288/288 frame |
 | file 輸入模式（`--aomenc-input file`） | 288/288 frame、暫存 .y4m 事後刪除 |
+| auto 平台預設（`AOMP_STUB_NO_Y4M=1`） | Windows → file 模式、其他 → Y4M stdin（讀 manifest 斷言） |
 | 輸出目錄不存在 | 明確錯誤（exit 2） |
 
 另外以真實驗證：`-ss` + `-frames:v` 精確取段（240 frame 切成 80/80/80）、
 IVF concat → MKV 後 24fps 正確判讀、AAC 48kHz 完整保留、yuvj→yuv420p range 轉換正確
 （128→126，無色偏）。**真實 Windows aomenc v3.14.1** 以使用者實際命令參數
 （good 模式 + 2-pass + 短參數 + `--webm`）端到端通過：300/300 frame、全驗證項目 ok，
-且驗證了「stdin+good 會當機 → 自動 fallback 到 file 模式」的路徑。
+且驗證了「stdin+good 會當機 → 自動 fallback 到 file 模式」的路徑（現在 Windows 的
+`auto` 已預設 file 模式，該 fallback 仍保留作為強制 stdin 時的安全網）。
 
 ---
 
@@ -199,8 +202,9 @@ IVF concat → MKV 後 24fps 正確判讀、AAC 48kHz 完整保留、yuvj→yuv4
 
 | 模式 | 使用的 aomenc 選項 | ffmpeg 餵入格式 |
 |---|---|---|
-| Y4M pipe | `--y4m`（僅當 build 支援）、`--ivf`、`-o FILE`、`--threads=N` | `-f yuv4mpegpipe -` |
-| Raw pipe（無 `--y4m` 的 build） | `--i420/--i422/--i444`、`--width`、`--height`、`--fps=N/D`、`[--input-bit-depth=D]`、`--ivf`、`-o FILE`、`--threads=N` | `-f rawvideo -` |
+| `auto`（預設） | `--y4m`（僅當 build 支援；否則靠 magic 自動偵測）。Windows 上直接改走 file 模式（寫 `.y4m` 暫存檔），因為 good 模式吃 stdin 必當機 | `-f yuv4mpegpipe` |
+| Y4M pipe（`--aomenc-input y4m`） | `--y4m`（僅當 build 支援）、`--ivf`、`-o FILE`、`--threads=N`；無 flag 時靠 stdin 的 `YUV4MPEG2` magic 自動偵測 | `-f yuv4mpegpipe -` |
+| Raw pipe（`--aomenc-input raw`） | `--i420/--i422/--i444`、`--width`、`--height`、`--fps=N/D`、`[--input-bit-depth=D]`、`--ivf`、`-o FILE`、`--threads=N`（僅供極老/特殊 build，現代 build 一律自動偵測 Y4M） | `-f rawvideo -` |
 | File（`--aomenc-input file`） | `--y4m`（僅當 build 支援；否則靠副檔名偵測）、`--ivf`、`-o FILE`、`--threads=N` | 暫存 `.y4m` 檔（encode 後刪除） |
 
 其餘使用者參數全部原樣透傳；短參數（`-w/-h/-t/-b/-p` 等）的值會被正確保留，
@@ -217,12 +221,16 @@ aomenc 的容器支援。
 ### 真實 Windows aomenc v3.14.1 的行為（開發機實測）
 
 - **沒有 `--y4m` flag**，但會自動嗅探 stdin 的 `YUV4MPEG2` magic → Y4M pipe 照樣可用；
-  工具預設對這類 build 走 raw 模式（安全選擇）。
+  這是 libaom 自 v1.0.0（2019）起的統一行為，非 Windows 特有。
 - **good-quality 模式（預設）+ stdin 輸入 → 必 crash**（access violation、
   輸出損壞）；**改用檔案輸入則完全正常**。已驗證使用者的日常命令
   （`aomenc ... -b 10 -p 2 --webm -o out.webm input.y4m`，good 模式）可正常執行。
-  → 工具的解法：偵測到 segment 以 crash exit code 失敗時，**自動 fallback 到
-  `file` 模式**重試失敗的 segment（也可手動 `--aomenc-input file` 避免先當一輪）。
+  → 因此在 **Windows** 上，`--aomenc-input auto` 預設直接採用 `file` 模式
+  （寫暫存 `.y4m` 檔），不會先 crash 一輪；Linux/macOS 預設走 Y4M stdin
+  （magic 自動偵測）。
+- 若使用者強制 stdin（`--aomenc-input y4m`），或非 Windows build 仍吃 stdin 當機，
+  工具偵測到 segment 以 crash exit code 失敗時，**自動 fallback 到 `file` 模式**
+  重試失敗的 segment（安全網；也可手動 `--aomenc-input file` 直接指定）。
 - 該 build 對**極短影片**（約 <50 frames）即使檔案輸入也可能在 good 模式 crash——
   與工具無關（直接跑 aomenc 一樣），segment 夠長就不會遇到。
 - `--rt` 模式 + stdin 正常。
@@ -249,8 +257,9 @@ positional token（但 `-w/-h/-t/-b/-p` 等短參數的值除外）。`--passes=
 - 非 Opus 音訊一律在 mux 階段轉為 Opus（需 ffmpeg 含 `libopus`，位元率可用
   `--audio-bitrate` 指定）；無此 encoder 時 exit 2 拒絕，因此 WebM 輸出可接受任何
   音訊來源。
-- `--aomenc-input file` 會產生等於各 segment 原始大小的暫存 `.y4m` 檔（成功後刪除）；
-  這是為了相容「good 模式吃 stdin 會當機」的 aomenc build。
+- `--aomenc-input file`（及 Windows 的 `auto` 預設）會產生等於各 segment 原始大小的
+  暫存 `.y4m` 檔（成功後刪除）；這是為了相容「good 模式吃 stdin 會當機」的
+  Windows aomenc build。
 - `--fast-count` 信任 container 的 frame 數並停用 VFR 偵測，僅適用於確定為 CFR 的檔案。
 - workdir 一次只能被一個執行例使用（無 lock 檔；並發執行同一 workdir 未定義行為）。
 - attachments（內嵌字型）不保留。
