@@ -8,12 +8,14 @@ import time
 from .util import human_duration
 
 BAR_WIDTH = 50
+LINES = 4
 
 
 class Progress:
     def __init__(self, enabled=True):
         self.tty = enabled and sys.stdout.isatty()
         self.last_summary = 0.0
+        self.rendered = False
 
     def _format(self, state):
         total = state["total"] or 1
@@ -41,19 +43,29 @@ class Progress:
             f"active: {active}\n"
         )
 
+    def _rewind(self):
+        """Move the cursor back to the first progress line and clear the block."""
+        sys.stdout.write("\x1b[%dA" % LINES)
+        for _ in range(LINES):
+            sys.stdout.write("\x1b[2K\x1b[1B")
+        sys.stdout.write("\x1b[%dA" % LINES)
+
     def render(self, state):
         if self.tty:
-            sys.stdout.write("\x1b[H\x1b[J")
+            if self.rendered:
+                self._rewind()
+            self.rendered = True
         else:
             now = time.time()
-            if now - self.last_summary < 5.0:
+            if self.last_summary and now - self.last_summary < 5.0:
                 return
             self.last_summary = now
         sys.stdout.write(self._format(state))
         sys.stdout.flush()
 
     def render_final(self, state):
-        if self.tty:
-            sys.stdout.write("\x1b[H\x1b[J")
+        if self.tty and self.rendered:
+            self._rewind()
+            self.rendered = False
         sys.stdout.write(self._format(state))
         sys.stdout.flush()

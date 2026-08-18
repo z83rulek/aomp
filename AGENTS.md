@@ -13,7 +13,7 @@
 - Architecture authority: `docs/DESIGN.md`. User docs (`README.md`) are in Traditional Chinese — keep that for doc changes.
 
 ## Architecture
-- Flow: `cli.py` (orchestration, args) -> `media.py` (probe / authoritative frame count / VFR detection) -> `segment.py` (frame-index ranges) -> `encode.py` (worker threads, `ffmpeg | aomenc` pipe) -> `mux.py` (concat + stream copy, zero re-encode) -> `verify.py` (probe + full `-f framecrc` decode).
+- Flow: `cli.py` (orchestration, args) -> `media.py` (probe / authoritative frame count / VFR detection) -> `segment.py` (frame-index ranges) -> `encode.py` (worker threads, `ffmpeg | aomenc` pipe) -> `mux.py` (concat + stream copy, zero video re-encode; non-Opus audio converted to Opus) -> `verify.py` (probe + full `-f framecrc` decode).
 - Resume: `<output>.work/manifest.json`. IVF written as `seg_XXXXXX.ivf.part` then atomic `os.replace`; resume re-verifies size + SHA-256. Input signature (path/size/mtime_ns) or args-hash change invalidates and restarts. Re-run the same command to resume.
 - Exit codes: 0 ok, 1 encoding/mux/validation failure (resumable), 2 config/media error (not resumable), 130 Ctrl-C.
 

@@ -15,7 +15,8 @@ from .media import MediaError, analyze_frames, count_frames, probe_input, resolv
 from .mux import MuxError, mux
 from .progress import Progress
 from .segment import plan_segments
-from .util import aomenc_supports_y4m, run_capture, sha256_file
+from .util import (aomenc_supports_y4m, ffmpeg_supports_libopus, run_capture,
+                   sha256_file)
 from .verify import verify_output
 
 _PRIMARIES = {
@@ -441,6 +442,18 @@ def run(args):
     if not args.quiet:
         print(f"video  : {media.video_codec} {media.width}x{media.height} {media.pix_fmt} "
               f"{media.fps} fps")
+
+    non_opus = [a for a in media.audio if (a.codec or "").lower() != "opus"]
+    if non_opus:
+        if not ffmpeg_supports_libopus(ffmpeg):
+            raise ConfigError(
+                "input has non-Opus audio (e.g. %s) but this ffmpeg build lacks the "
+                "libopus encoder; aomp converts audio to Opus during muxing"
+                % non_opus[0].codec
+            )
+        if not args.quiet:
+            print(f"audio  : {len(non_opus)} non-Opus stream(s) will be converted to "
+                  f"Opus during muxing")
 
     if args.fast_count:
         if media.nb_frames and media.nb_frames > 0:

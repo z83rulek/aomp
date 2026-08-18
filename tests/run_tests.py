@@ -142,7 +142,7 @@ def test_basic_flow(tmp):
         check("basic_flow_codec", "codec_name=av1" in "\n".join(frames))
         check("basic_flow_fps", "avg_frame_rate=24/1" in "\n".join(frames))
         audio = probe(out, "a:0").splitlines()
-        check("basic_flow_audio", "codec_name=aac" in "\n".join(audio)
+        check("basic_flow_audio", "codec_name=opus" in "\n".join(audio)
               and "sample_rate=48000" in "\n".join(audio), "\n".join(audio))
         subs = probe(out, "s").splitlines()
         check("basic_flow_subs", bool(subs), "\n".join(subs))
@@ -426,6 +426,34 @@ def test_file_input_mode(tmp):
     check("file_mode_cleans_y4m", leftover == [], str(leftover))
 
 
+def test_bluray_pcm_to_opus(tmp):
+    """pcm_bluray audio (cannot be stream-copied into mkv) must be converted to Opus."""
+    inp = os.path.join(tmp, "in_blu.m2ts")
+    out = os.path.join(tmp, "out_blu.mkv")
+    cmd = [
+        FFMPEG, "-hide_banner", "-loglevel", "error", "-y",
+        "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24",
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
+        "-t", "4",
+        "-map", "0:v", "-map", "1:a",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "ultrafast",
+        "-g", "24", "-sc_threshold", "0",
+        "-c:a", "pcm_bluray",
+        "-y", inp,
+    ]
+    r = run(cmd)
+    check("bluray_input_rc", r.returncode == 0, r.stderr[-1000:])
+    if r.returncode != 0:
+        return
+    r = aomp(["--ffmpeg", FFMPEG, "--ffprobe", FFPROBE, "--aomenc", STUB,
+              "-o", out, "--segment-frames", "48", inp])
+    check("bluray_rc", r.returncode == 0, r.stderr[-1500:])
+    if r.returncode == 0:
+        audio = probe(out, "a:0").splitlines()
+        check("bluray_audio_opus", "codec_name=opus" in "\n".join(audio),
+              "\n".join(audio))
+
+
 def main():
     global STUB
     tmp = tempfile.mkdtemp(prefix="aomp_test_")
@@ -439,6 +467,7 @@ def main():
         test_input_change_invalidates, test_vfr_rejected_and_convert,
         test_sar_preserved, test_aomenc_args_passthrough, test_raw_input_mode,
         test_forced_y4m_sniffing, test_twopass_shortopts, test_file_input_mode,
+        test_bluray_pcm_to_opus,
     ]
     t0 = time.time()
     for t in tests:

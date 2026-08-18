@@ -58,8 +58,12 @@ def verify_output(cfg, media, out, container):
           f"{len(audios)} streams vs {len(media.audio)} expected")
     for i, (a, src) in enumerate(zip(audios, media.audio)):
         try:
-            sr_ok = int(a.get("sample_rate") or 0) == src.sample_rate
             ch_ok = int(a.get("channels") or 0) == src.channels
+            if src.codec.lower() == "opus":
+                sr_ok = int(a.get("sample_rate") or 0) == src.sample_rate
+            else:
+                sr_ok = a.get("codec_name") == "opus" \
+                    and int(a.get("sample_rate") or 0) == 48000
         except (ValueError, TypeError):
             sr_ok = ch_ok = False
         check(f"audio_{i}", sr_ok and ch_ok,

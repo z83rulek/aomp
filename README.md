@@ -7,7 +7,7 @@
    → frame-accurate 切割（以 frame 索引為邊界，而非粗略的時間切割）
    → N 個平行 ffmpeg | aomenc job（每個產生一個 AV1 IVF segment）
    → FFmpeg concat demuxer + stream copy 合併（video 絕不重新編碼）
-   → 保留原始 audio / subtitles / chapters / metadata
+   → 保留 subtitles / chapters / metadata（非 Opus 音訊轉為 Opus）
    → 最終容器 + 完整驗證
 ```
 
@@ -237,7 +237,9 @@ IVF 檔案存在**且**符合記錄的 size + SHA-256 的 segment 會被略過�
    （無 intermediate raw 檔；Y4M 直接串流）。job 由 queue 依序取得，最多
    `--workers` 個同時執行。
 5. **合併** — `ffmpeg -f concat` 用 `-c copy` 重組 IVF segment（video 從不重新編碼），
-   並把原始 audio、subtitles、chapters、metadata 一起複製進 MKV/WebM。
+   並把 subtitles、chapters、metadata 一起複製進 MKV/WebM。音訊若非 Opus 一律轉為
+   Opus（避免 `pcm_bluray` 等無法 stream copy 進 Matroska 的 codec）；純 Opus 則
+   直接 copy。
 6. **驗證** — 對輸出做 probe 與完整 decode：container、codec、尺寸、frame rate、
    audio streams、duration 與精確 frame 數。
 
@@ -290,7 +292,7 @@ python3 tests/run_tests.py
 涵蓋的情境：基本流程（video+audio+subs+chapters+metadata）、workers=1、
 多 segment、resume（只重編缺失的 segment）、segment 失敗後 resume、keep-temp、
 `--check-env`、`--help`、參數驗證、輸入變更失效、VFR 拒絕/轉換、SAR 保留、
-aomenc-arg quoting 透傳。
+aomenc-arg quoting 透傳、Blu-ray PCM 音訊轉 Opus。
 
 要對真實 aomenc 測試，在任何命令中把 `--aomenc` 指向 `/usr/bin/aomenc` 即可。
 
@@ -304,8 +306,9 @@ aomenc-arg quoting 透傳。
 - **VFR 輸入**除非使用 `--allow-cfr-convert`，否則拒絕；轉換會以平均 frame rate
   重新定時（duration 略變，frame 數不變）。
 - **Interlaced 輸入**會自動去交錯，沒有保留交錯模式。
-- **WebM 輸出**要求音訊是 WebM 接受的 codec（例如 Opus/Vorbis），因為音訊只 stream copy，
-  絕不重新編碼；容器請用 `--container webm`（aomenc 的 `--webm` 會被自動忽略）。
+- **WebM 輸出**已可搭配任何音訊來源：非 Opus 音訊會在 mux 時自動轉為 Opus
+  （需 ffmpeg 含 `libopus`）；容器請用 `--container webm`（aomenc 的 `--webm`
+  會被自動忽略）。
 - **`file` 輸入模式**（`--aomenc-input file`）會產生等於各 segment 原始大小的暫存
   `.y4m` 檔；encode 成功後自動刪除。
 - **Fast count 模式**（`--fast-count`）信任 container 的 frame 數並停用 VFR 偵測；

@@ -90,6 +90,16 @@ def human_duration(sec):
     return f"{h:02d}:{m:02d}:{s:02d}"
 
 
+def ffmpeg_supports_libopus(ffmpeg):
+    """Check whether this ffmpeg build has the libopus encoder (for audio remux)."""
+    try:
+        rc, out, err = run_capture([ffmpeg, "-hide_banner", "-encoders"])
+    except OSError:
+        return False
+    text = (out or b"") + (err or b"")
+    return b"libopus" in text
+
+
 def aomenc_supports_y4m(aomenc):
     """Probe whether this aomenc build accepts --y4m input.
 

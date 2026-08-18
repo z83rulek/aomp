@@ -17,7 +17,7 @@
                    | aomenc --y4m - --ivf -o seg_XXXXXX.ivf.part
    → .part 成功後 atomic rename 為 .ivf，並記錄 size + SHA-256 到 manifest
    → FFmpeg concat demuxer + stream copy 合併（video 零 re-encode）
-   → 原始 audio / subtitles / chapters / metadata / SAR 一起 stream copy
+   → subtitles / chapters / metadata / SAR 一起 stream copy（非 Opus 音訊轉為 Opus）
    → 完整驗證（container、codec、dimensions、fps、audio、duration、精確 frame 數）
    → 成功後清理 workdir（--keep-temp 可保留）
 ```
@@ -100,8 +100,12 @@ ffmpeg -hide_banner -loglevel error -nostdin
 - IVF 本身不含 fps；依賴 AV1 sequence header 的 timing info 讓 ffmpeg 判讀。
   為防真實 aomenc 輸出不帶 timing info 的 edge case，mux 時額外加
   `-r <fps>`（精確分數格式，如 `-r 24000/1001`）強制 output frame rate。
-- 音訊/字幕/chapters/metadata/SAR 全部從原檔 stream copy 保留：
+- 字幕/chapters/metadata/SAR 全部從原檔 stream copy 保留：
   `-map 0:v:0 -map 1:a? -map 1:s? -map 1:d? -map_chapters 1 -map_metadata 1`。
+- 音訊處理（`mux._audio_args`）：純 Opus → `-c:a copy`；否則一律 `-c:a libopus`
+  重編為 Opus（位元率 = `channels × 48k`，至少 64k）。原因是 `pcm_bluray` 等 codec
+  沒有 Matroska tag、WebM 也只接受 Opus/Vorbis，stream copy 會 mux 失敗。
+  啟動時若來源含非 Opus 音訊而 ffmpeg 缺 `libopus`，直接以 exit 2 拒絕。
 - concat list 內的路徑做單引號 escaping（`'` → `'\''`），絕對路徑用 `/` 分隔。
 
 ### 2.6 Resume / Manifest
@@ -132,7 +136,8 @@ ffmpeg -hide_banner -loglevel error -nostdin
 
 1. ffprobe 檢查 container（matroska/webm）
 2. video stream：codec = av1、dimensions 一致、fps 在 1% 內
-3. audio stream：數量、sample rate、channels 與來源一致
+3. audio stream：數量一致；Opus 來源比對 sample rate 與 channels，非 Opus 來源
+   預期為 48kHz Opus（channel 數一致）
 4. **完整 decode**（`-f framecrc`）：frame 數必須等於來源 frame 數（同時驗證可解碼性）
 5. duration 以 `frame_count / fps` 為基準（比對 container duration，容差 1.5 frame）
 
@@ -229,7 +234,8 @@ positional token（但 `-w/-h/-t/-b/-p` 等短參數的值除外）。`--passes=
 - VFR 預設拒絕；`--allow-cfr-convert` 會將影片 re-time 為平均 frame rate
   （duration 略變，frame 數不變）。
 - interlaced 一律自動 yadif，無保留交錯模式。
-- WebM 輸出要求音訊為 WebM 相容 codec（Opus/Vorbis），因音訊只 stream copy。
+- 非 Opus 音訊一律在 mux 階段轉為 Opus（需 ffmpeg 含 `libopus`）；無此 encoder 時
+  exit 2 拒絕，因此 WebM 輸出可接受任何音訊來源。
 - `--aomenc-input file` 會產生等於各 segment 原始大小的暫存 `.y4m` 檔（成功後刪除）；
   這是為了相容「good 模式吃 stdin 會當機」的 aomenc build。
 - `--fast-count` 信任 container 的 frame 數並停用 VFR 偵測，僅適用於確定為 CFR 的檔案。
