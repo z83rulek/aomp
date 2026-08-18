@@ -24,7 +24,7 @@ def _concat_list(manifest, segments_dir):
     return "\n".join(lines) + "\n"
 
 
-def _audio_args(manifest):
+def _audio_args(manifest, audio_bitrate=None):
     """Audio must be Opus for webm and pcm_bluray cannot be stored in mkv, so
     any non-Opus audio stream is re-encoded to Opus; Opus-only audio is copied.
     """
@@ -33,6 +33,8 @@ def _audio_args(manifest):
         return ["-c:a", "copy"]
     if all((a.get("codec") or "").lower() == "opus" for a in audio):
         return ["-c:a", "copy"]
+    if audio_bitrate:
+        return ["-c:a", "libopus", "-b:a", f"{audio_bitrate}k"]
     channels = max((a.get("channels") or 2) for a in audio)
     kbps = max(64, channels * 48)
     return ["-c:a", "libopus", "-b:a", f"{kbps}k"]
@@ -54,7 +56,7 @@ def mux(cfg, manifest, out, container):
         "-map_metadata", "1",
         "-c:v", "copy", "-c:s", "copy", "-c:d", "copy",
     ]
-    cmd += _audio_args(manifest)
+    cmd += _audio_args(manifest, getattr(cfg, "audio_bitrate", None))
     if cfg.sar and cfg.sar != Fraction(1, 1):
         dar = float(Fraction(cfg.sar.numerator * cfg.width, cfg.sar.denominator * cfg.height))
         cmd += ["-aspect", f"{dar:.6f}"]

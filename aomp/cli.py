@@ -92,6 +92,9 @@ def parse_args(argv):
                    help="temporary work directory (default: <output>.work)")
     p.add_argument("--container", choices=("mkv", "webm"), default=None,
                    help="output container (default: mkv, or webm if output ends in .webm)")
+    p.add_argument("--audio-bitrate", type=int, default=None,
+                   help="Opus bitrate in kbps for non-Opus audio converted during muxing "
+                        "(default: auto, channels x 48k, min 64k)")
     p.add_argument("--threads", type=int, default=None,
                    help="aomenc threads per worker (default: cpu_count // workers)")
     p.add_argument("--aomenc-input", choices=("auto", "y4m", "raw", "file"), default="auto",
@@ -345,6 +348,7 @@ def fresh_manifest(args, manifest_path, workdir, segments_dir, logs_dir, media, 
         "y4m": y4m_input,
         "file_input": file_input,
         "passes": passes,
+        "audio_bitrate": args.audio_bitrate,
     }
     m["segments"] = [
         {
@@ -412,6 +416,8 @@ def run(args):
         raise ConfigError("--segment-duration must be > 0")
     if args.segment_frames is not None and args.segment_duration is not None:
         raise ConfigError("use either --segment-duration or --segment-frames, not both")
+    if args.audio_bitrate is not None and args.audio_bitrate < 1:
+        raise ConfigError("--audio-bitrate must be >= 1 (kbps)")
 
     ffmpeg = which_or("ffmpeg", args.ffmpeg)
     ffprobe = which_or("ffprobe", args.ffprobe)
@@ -455,6 +461,8 @@ def run(args):
         if not args.quiet:
             print(f"audio  : {len(non_opus)} non-Opus stream(s) will be converted to "
                   f"Opus during muxing")
+    elif args.audio_bitrate is not None and not args.quiet:
+        print("note: --audio-bitrate ignored because all audio streams are already Opus")
 
     if args.fast_count:
         if media.nb_frames and media.nb_frames > 0:
@@ -615,6 +623,7 @@ def run(args):
         height=media.height,
         fps=media.fps,
         keyframes=keyframes,
+        audio_bitrate=args.audio_bitrate,
     )
     cfg.stop_event = threading.Event()
     cfg.save_manifest = lambda: save(manifest_path, m)

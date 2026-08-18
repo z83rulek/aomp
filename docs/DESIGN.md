@@ -113,9 +113,10 @@ keyframe 清單由 ffprobe packet 掃描取得（見 §2.2）。
 - 字幕/chapters/metadata/SAR 全部從原檔 stream copy 保留：
   `-map 0:v:0 -map 1:a? -map 1:s? -map 1:d? -map_chapters 1 -map_metadata 1`。
 - 音訊處理（`mux._audio_args`）：純 Opus → `-c:a copy`；否則一律 `-c:a libopus`
-  重編為 Opus（位元率 = `channels × 48k`，至少 64k）。原因是 `pcm_bluray` 等 codec
-  沒有 Matroska tag、WebM 也只接受 Opus/Vorbis，stream copy 會 mux 失敗。
-  啟動時若來源含非 Opus 音訊而 ffmpeg 缺 `libopus`，直接以 exit 2 拒絕。
+  重編為 Opus（位元率預設 = `channels × 48k`、至少 64k，可用 `--audio-bitrate N`
+  覆寫）。原因是 `pcm_bluray` 等 codec 沒有 Matroska tag、WebM 也只接受
+  Opus/Vorbis，stream copy 會 mux 失敗。啟動時若來源含非 Opus 音訊而 ffmpeg 缺
+  `libopus`，直接以 exit 2 拒絕。
 - concat list 內的路徑做單引號 escaping（`'` → `'\''`），絕對路徑用 `/` 分隔。
 
 ### 2.6 Resume / Manifest
@@ -245,8 +246,9 @@ positional token（但 `-w/-h/-t/-b/-p` 等短參數的值除外）。`--passes=
 - VFR 預設拒絕；`--allow-cfr-convert` 會將影片 re-time 為平均 frame rate
   （duration 略變，frame 數不變）。
 - interlaced 一律自動 yadif，無保留交錯模式。
-- 非 Opus 音訊一律在 mux 階段轉為 Opus（需 ffmpeg 含 `libopus`）；無此 encoder 時
-  exit 2 拒絕，因此 WebM 輸出可接受任何音訊來源。
+- 非 Opus 音訊一律在 mux 階段轉為 Opus（需 ffmpeg 含 `libopus`，位元率可用
+  `--audio-bitrate` 指定）；無此 encoder 時 exit 2 拒絕，因此 WebM 輸出可接受任何
+  音訊來源。
 - `--aomenc-input file` 會產生等於各 segment 原始大小的暫存 `.y4m` 檔（成功後刪除）；
   這是為了相容「good 模式吃 stdin 會當機」的 aomenc build。
 - `--fast-count` 信任 container 的 frame 數並停用 VFR 偵測，僅適用於確定為 CFR 的檔案。

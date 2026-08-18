@@ -104,6 +104,7 @@ aomp [options] INPUT
 | `--aomenc-args "STRING"` | 一整串 shell-quoted 的 aomenc 參數（可重複） |
 | `-a, --aomenc-arg ARG` | 單一逐字 aomenc 參數（可重複） |
 | `--container mkv\|webm` | 輸出容器（預設 mkv；輸出檔名為 `.webm` 時自動用 webm） |
+| `--audio-bitrate N` | 非 Opus 音訊轉為 Opus 時的位元率（kbps；預設依頻道數自動） |
 | `--threads N` | 每個 worker 的 aomenc threads（預設 `cpu_count // workers`） |
 | `--aomenc-input auto\|y4m\|raw\|file` | 餵給 aomenc 的輸入方式（預設 auto；見「aomenc 輸入模式」） |
 | `--strict-seek` | 每個 segment 從頭 decode（較慢，最大 seek 精確度） |
@@ -150,6 +151,15 @@ WebM。因此直接執行 `aomenc -o out.mkv` 寫出的其實是 WebM，檔名�
 **2-pass 支援**：`--passes=2`（或 `-p 2`）可用。每個 segment 各自執行一次
 2-pass（工具會自動注入獨立的 `--fpf=<seg>.fpf` 避免平行碰撞）。
 注意：segment 各自分配位元率，與整片 2-pass 的位元率分配略有不同。
+
+### 音訊處理
+
+非 Opus 音訊在 mux 階段一律轉為 **Opus**（避免 `pcm_bluray` 等無法寫進
+Matroska/WebM 的 codec），因此 WebM 輸出可接受任何音訊來源；純 Opus 音訊則直接
+stream copy，不做轉換。轉換位元率預設為 `max(64, 最大頻道數 × 48)` kbps，
+可用 `--audio-bitrate N`（kbps）覆寫。此選項需要 ffmpeg 含 `libopus` encoder；
+輸入含非 Opus 音訊而 ffmpeg 缺少該 encoder 時，aomp 會直接拒絕（exit 2）。
+音訊只在 mux 時轉換一次，**video 從頭到尾不重新編碼**。
 
 ### Threads / oversubscription
 
@@ -238,8 +248,8 @@ IVF 檔案存在**且**符合記錄的 size + SHA-256 的 segment 會被略過�
    `--workers` 個同時執行。
 5. **合併** — `ffmpeg -f concat` 用 `-c copy` 重組 IVF segment（video 從不重新編碼），
    並把 subtitles、chapters、metadata 一起複製進 MKV/WebM。音訊若非 Opus 一律轉為
-   Opus（避免 `pcm_bluray` 等無法 stream copy 進 Matroska 的 codec）；純 Opus 則
-   直接 copy。
+   Opus（避免 `pcm_bluray` 等無法 stream copy 進 Matroska 的 codec；轉換位元率
+   可用 `--audio-bitrate` 指定，預設依頻道數自動）；純 Opus 則直接 copy。
 6. **驗證** — 對輸出做 probe 與完整 decode：container、codec、尺寸、frame rate、
    audio streams、duration 與精確 frame 數。
 
@@ -307,8 +317,8 @@ aomenc-arg quoting 透傳、Blu-ray PCM 音訊轉 Opus。
   重新定時（duration 略變，frame 數不變）。
 - **Interlaced 輸入**會自動去交錯，沒有保留交錯模式。
 - **WebM 輸出**已可搭配任何音訊來源：非 Opus 音訊會在 mux 時自動轉為 Opus
-  （需 ffmpeg 含 `libopus`）；容器請用 `--container webm`（aomenc 的 `--webm`
-  會被自動忽略）。
+  （需 ffmpeg 含 `libopus`；轉換位元率可用 `--audio-bitrate` 指定）；容器請用
+  `--container webm`（aomenc 的 `--webm` 會被自動忽略）。
 - **`file` 輸入模式**（`--aomenc-input file`）會產生等於各 segment 原始大小的暫存
   `.y4m` 檔；encode 成功後自動刪除。
 - **Fast count 模式**（`--fast-count`）信任 container 的 frame 數並停用 VFR 偵測；

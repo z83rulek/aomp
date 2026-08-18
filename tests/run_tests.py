@@ -512,6 +512,44 @@ def test_bluray_pcm_to_opus(tmp):
               "\n".join(audio))
 
 
+def test_audio_args_bitrate(tmp):
+    """_audio_args must apply --audio-bitrate to non-Opus conversion and keep
+    Opus-only streams as stream copy."""
+    from aomp.mux import _audio_args
+    aac = {"media": {"audio": [{"codec": "aac", "channels": 2}]}}
+    check("audio_auto_bitrate",
+          _audio_args(aac) == ["-c:a", "libopus", "-b:a", "96k"],
+          str(_audio_args(aac)))
+    check("audio_custom_bitrate",
+          _audio_args(aac, 48) == ["-c:a", "libopus", "-b:a", "48k"],
+          str(_audio_args(aac, 48)))
+    opus = {"media": {"audio": [{"codec": "opus", "channels": 2}]}}
+    check("audio_opus_copy",
+          _audio_args(opus, 48) == ["-c:a", "copy"],
+          str(_audio_args(opus, 48)))
+
+
+def test_audio_bitrate_option(tmp):
+    """--audio-bitrate must be accepted end-to-end and keep audio as Opus."""
+    inp = os.path.join(tmp, "in15.mkv")
+    make_input(inp)
+    out = os.path.join(tmp, "out15.mkv")
+    r = aomp(["--ffmpeg", FFMPEG, "--ffprobe", FFPROBE, "--aomenc", STUB,
+              "-o", out, "--segment-frames", "96",
+              "--audio-bitrate", "48", inp])
+    check("audio_bitrate_rc", r.returncode == 0, r.stderr[-1500:])
+    if r.returncode == 0:
+        audio = probe(out, "a:0").splitlines()
+        check("audio_bitrate_opus", "codec_name=opus" in "\n".join(audio),
+              "\n".join(audio))
+        frames = probe(out).splitlines()
+        check("audio_bitrate_frames", "nb_read_frames=288" in "\n".join(frames),
+              "\n".join(frames))
+    r = aomp(["--ffmpeg", FFMPEG, "--ffprobe", FFPROBE, "--aomenc", STUB,
+              "--audio-bitrate", "0", inp])
+    check("audio_bitrate_zero_rejected", r.returncode == 2, f"rc={r.returncode}")
+
+
 def main():
     global STUB
     tmp = tempfile.mkdtemp(prefix="aomp_test_")
@@ -526,6 +564,7 @@ def main():
         test_sar_preserved, test_aomenc_args_passthrough, test_raw_input_mode,
         test_forced_y4m_sniffing, test_twopass_shortopts, test_file_input_mode,
         test_seek_command_construction, test_bluray_pcm_to_opus,
+        test_audio_args_bitrate, test_audio_bitrate_option,
     ]
     t0 = time.time()
     for t in tests:
