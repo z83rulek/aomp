@@ -100,6 +100,13 @@ aomp [options] INPUT
 `--obu`、`--limit`、`--pass`、`--fpf`，以及非 `-` 開頭的 positional token。
 `--webm` 會被自動忽略並警告（改用 `--container webm`）。
 
+**aomenc 容器輸出**：aomenc 本身只支援 **IVF**、**OBU**（原始 AV1 bitstream）與
+**WebM** 三種輸出容器，**不支援 MKV**。容器由 flag（`--ivf`/`--obu`/`--webm`）決定；
+沒有 flag 時以輸出副檔名判定：`.ivf`→IVF、`.obu`→OBU，其他副檔名（含 `.mkv`）→
+WebM。因此直接執行 `aomenc -o out.mkv` 寫出的其實是 WebM，檔名只是裝飾。**aomp 不受
+影響**：aomp 固定用 `--ivf` 取得 segment，最後的 `.mkv`/`.webm` 由 aomp 自己用 ffmpeg
+組出真正的 Matroska/WebM（含 audio/subs/chapters/metadata）。
+
 **2-pass 支援**：`--passes=2`（或 `-p 2`）可用。每個 segment 各自執行一次
 2-pass（工具會自動注入獨立的 `--fpf=<seg>.fpf` 避免平行碰撞）。
 注意：segment 各自分配位元率，與整片 2-pass 的位元率分配略有不同。

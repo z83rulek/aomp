@@ -190,6 +190,13 @@ IVF concat → MKV 後 24fps 正確判讀、AAC 48kHz 完整保留、yuvj→yuv4
 `--webm` 自動剝除並警告。2-pass（`--passes=2`/`-p 2`）時工具會為每個 segment 注入
 獨立的 `--fpf=<seg>.fpf`，避免平行執行時 pass 統計檔互相碰撞。
 
+**aomenc 輸出容器**：aomenc 只支援 **IVF**、**OBU**（raw AV1 bitstream）與 **WebM**
+三種容器，**沒有 MKV**。容器由 `--ivf`/`--obu`/`--webm` flag 決定；無 flag 時以輸出
+副檔名判定——`.ivf`→IVF、`.obu`→OBU、其他（含 `.mkv`）→ WebM（WebM IO 有編譯時；
+實測 Windows v3.14.1：`-o out.mkv` 實際寫出 EBML/WebM，`--ivf` 可覆寫）。aomp 固定
+用 `--ivf` 取得 segment，最終 `.mkv`/`.webm` 由 mux 階段（§2.5）自行組出，不依賴
+aomenc 的容器支援。
+
 ### 真實 Windows aomenc v3.14.1 的行為（開發機實測）
 
 - **沒有 `--y4m` flag**，但會自動嗅探 stdin 的 `YUV4MPEG2` magic → Y4M pipe 照樣可用；
