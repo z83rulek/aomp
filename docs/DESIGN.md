@@ -153,6 +153,24 @@ Y4M pipe（stdin，靠 magic 自動偵測）。仍有 build 吃 stdin 當機時�
 4. **完整 decode**（`-f framecrc`）：frame 數必須等於來源 frame 數（同時驗證可解碼性）
 5. duration 以 `frame_count / fps` 為基準（比對 container duration，容差 1.5 frame）
 
+### 2.9 來源處理與正確性備註
+
+- **Frame 精確度**：`-ss` 放在 `-i` 前對 re-encode 輸出是 frame-accurate 的（ffmpeg
+  會 seek 到最近的 keyframe 再往前 decode）。最終驗證會完整 decode 整個輸出並斷言
+  精確 frame 數，因此任何會 mis-seek 的病態 container 都會讓驗證失敗，而不是默默
+  產出錯誤檔案。`--strict-seek`（decode-from-start）是更保守的選項。
+- **VFR**：presentation timestamps 會變動的輸入預設拒絕（exit 2）；
+  `--allow-cfr-convert` 會以平均 frame rate 重新定時（duration 略變，frame 數不變）。
+- **Interlaced 輸入**：自動用 `yadif` 去交錯（會警告），不保留交錯模式。
+- **Anamorphic 影片**：來源 SAR 保留在輸出中。
+- **10/12-bit 影片**：以 10/12-bit Y4M 餵給 aomenc（`-strict -1`），bit depth 保留；
+  `--bit-depth` 可覆寫深度（由 ffmpeg 做轉換）。
+- **Color metadata**：預設不設定；來源有回報時，用 `--infer-color-metadata` 把
+  primaries/transfer/matrix 注入 aomenc。
+- **音訊**：純 Opus → stream copy；其餘一律在 mux 時轉為 Opus，位元率預設
+  `max(64, channels × 48)` kbps（`--audio-bitrate` 覆寫）。來源含非 Opus 音訊而
+  ffmpeg 缺 `libopus` 時啟動即 exit 2。video 從頭到尾零 re-encode。
+
 ---
 
 ## 3. 已驗證的行為（測試矩陣）

@@ -14,6 +14,8 @@
 專為完全離線的 Linux 環境設計：只需要 **Python 3（標準函式庫）**、**ffmpeg**、
 **ffprobe** 與 **aomenc**。不需要 pip package、不需要 Docker、不需要 AV1an。
 
+架構、設計決策與技術細節請見 [docs/DESIGN.md](docs/DESIGN.md)。
+
 ---
 
 ## 系統需求
@@ -141,16 +143,12 @@ aomp [options] INPUT
 `--obu`、`--limit`、`--pass`、`--fpf`，以及非 `-` 開頭的 positional token。
 `--webm` 會被自動忽略並警告（改用 `--container webm`）。
 
-**aomenc 容器輸出**：aomenc 本身只支援 **IVF**、**OBU**（原始 AV1 bitstream）與
-**WebM** 三種輸出容器，**不支援 MKV**。容器由 flag（`--ivf`/`--obu`/`--webm`）決定；
-沒有 flag 時以輸出副檔名判定：`.ivf`→IVF、`.obu`→OBU，其他副檔名（含 `.mkv`）→
-WebM。因此直接執行 `aomenc -o out.mkv` 寫出的其實是 WebM，檔名只是裝飾。**aomp 不受
-影響**：aomp 固定用 `--ivf` 取得 segment，最後的 `.mkv`/`.webm` 由 aomp 自己用 ffmpeg
-組出真正的 Matroska/WebM（含 audio/subs/chapters/metadata）。
+> aomenc 本身只支援 IVF/OBU/WebM 三種容器（**不支援 MKV**）；aomp 固定用 `--ivf`
+> 取得 segment，最終的 `.mkv`/`.webm` 由 aomp 自己用 ffmpeg 組出。容器判定細節見
+> DESIGN §4。
 
-**2-pass 支援**：`--passes=2`（或 `-p 2`）可用。每個 segment 各自執行一次
-2-pass（工具會自動注入獨立的 `--fpf=<seg>.fpf` 避免平行碰撞）。
-注意：segment 各自分配位元率，與整片 2-pass 的位元率分配略有不同。
+2-pass：`--passes=2`（或 `-p 2`）可用，每個 segment 各自執行一次 2-pass，aomp 會
+自動注入獨立的 `--fpf` 避免平行碰撞。
 
 ### 音訊處理
 
@@ -175,23 +173,14 @@ stream copy，不做轉換。轉換位元率預設為 `max(64, 最大頻道數 �
 
 | 模式 | 行為 |
 |---|---|
-| `auto`（預設） | Y4M。Linux/macOS → Y4M pipe（stdin，magic 自動偵測）；Windows → 寫暫存 `.y4m` 檔（因為部分 Windows build 的 good 模式吃 stdin 必當機） |
-| `y4m` | 強制 Y4M pipe（stdin）；build 有 `--y4m` 就加，沒有就靠 magic 自動嗅探 |
+| `auto`（預設） | Y4M。Linux/macOS → Y4M pipe（stdin，magic 自動偵測）；Windows → 寫暫存 `.y4m` 檔（部分 Windows build 的 good 模式吃 stdin 必當機） |
+| `y4m` | 強制 Y4M pipe（stdin） |
 | `raw` | 強制 raw planar pipe（`--i420/--i422/--i444 --width --height --fps`）——僅供極老/特殊 build |
-| `file` | 每個 segment 先寫成暫存 `.y4m` 檔再餵給 aomenc（見下方說明） |
+| `file` | 每個 segment 先寫成暫存 `.y4m` 檔再餵給 aomenc |
 
-**Windows 特例**：部分 aomenc build（例如 Windows v3.14.1）在 **good-quality 模式 +
-stdin 輸入**時必當機（access violation），改用檔案輸入則完全正常；`--rt` 模式 +
-stdin 正常。因此 `auto` 在 Windows 上預設走 `file` 模式，避免先 crash 一輪。
-
-**自動 fallback（安全網）**：若某個 build 吃 stdin 當機（例如你強制
-`--aomenc-input y4m`），工具偵測到 segment 以 crash 方式失敗（exit code 異常）時，
-會**自動切到 `file` 模式**重新編碼失敗的 segment，並顯示警告。你平常直接
-`aomenc input.y4m -o out.webm ...` 的用法不受影響；用本工具時它會自己處理。
-`file` 模式的代價是暫存檔佔磁碟（約等於各 segment 的原始大小），可用較短的
-`--segment-duration` 控制。
-
-各種模式的 frame-accurate 切割、IVF 輸出、合併與驗證流程完全相同。
+Windows 的 stdin-crash 背景與自動 fallback 的安全網機制見 DESIGN §4；`file` 模式的
+代價是暫存檔佔磁碟（約等於各 segment 的原始大小），可用較短的 `--segment-duration`
+控制。各種模式的 frame-accurate 切割、IVF 輸出、合併與驗證流程完全相同。
 
 ---
 
@@ -289,43 +278,6 @@ pwsh bin/batch.ps1 C:\videos -DryRun
 
 ---
 
-## 運作原理
-
-1. **分析** — ffprobe 讀取 duration、frame rate、尺寸、pixel format、
-   audio/subtitle/chapter/color metadata、SAR。
-2. **計算 frame 數** — 一次 decode pass（`-count_frames`）同時取得權威 frame 數
-   *以及*用於 VFR 偵測的 presentation-order 時間戳。
-3. **切割** — segment 是 frame-index 區間（`[start_frame, end_frame)`），
-   不會遺失、重複或亂序。
-4. **編碼** — 每個 worker 執行
-   `ffmpeg -ss <start> -i input -frames:v <n> -f yuv4mpegpipe - | aomenc [--y4m] - --ivf -o seg.ivf …`
-   （Linux/macOS 預設無 intermediate raw 檔、Y4M 直接串流；Windows 預設先寫暫存
-   `.y4m` 檔，見「aomenc 輸入模式」）。job 由 queue 依序取得，最多
-   `--workers` 個同時執行。
-5. **合併** — `ffmpeg -f concat` 用 `-c copy` 重組 IVF segment（video 從不重新編碼），
-   並把 subtitles、chapters、metadata 一起複製進 MKV/WebM。音訊若非 Opus 一律轉為
-   Opus（避免 `pcm_bluray` 等無法 stream copy 進 Matroska 的 codec；轉換位元率
-   可用 `--audio-bitrate` 指定，預設依頻道數自動）；純 Opus 則直接 copy。
-6. **驗證** — 對輸出做 probe 與完整 decode：container、codec、尺寸、frame rate、
-   audio streams、duration 與精確 frame 數。
-
-### 正確性備註
-
-- **Frame 精確度**：`-ss` 放在 `-i` 前對 re-encode 輸出是 frame-accurate 的
-  （ffmpeg 會 seek 到最近的 keyframe 再往前 decode）。最終驗證會完整 decode 整個輸出
-  並斷言精確 frame 數，因此任何會 mis-seek 的病態 container 都會讓驗證失敗，
-  而不是默默產出錯誤檔案。`--strict-seek`（decode-from-start）是更保守的選項。
-- **VFR**：presentation timestamps 會變動的輸入**預設拒絕**（`--allow-cfr-convert`
-  會以平均 frame rate 重新定時，duration 略變；frame 數不變）。
-- **Interlaced 輸入**：自動用 `yadif` 去交錯（會警告）。
-- **Anamorphic 影片**：來源 SAR 會保留在輸出中。
-- **10/12-bit 影片**：以 10/12-bit Y4M 餵給 aomenc（`-strict -1`）；bit depth 保留。
-  `--bit-depth` 可覆寫深度（由 ffmpeg 做轉換）。
-- **Color metadata**：預設不設定；來源有回報時，用 `--infer-color-metadata` 把
-  primaries/transfer/matrix 注入 aomenc。
-
----
-
 ## 工作目錄
 
 ```
@@ -372,17 +324,11 @@ aomenc-arg quoting 透傳、Blu-ray PCM 音訊轉 Opus。
 - **VFR 輸入**除非使用 `--allow-cfr-convert`，否則拒絕；轉換會以平均 frame rate
   重新定時（duration 略變，frame 數不變）。
 - **Interlaced 輸入**會自動去交錯，沒有保留交錯模式。
-- **WebM 輸出**已可搭配任何音訊來源：非 Opus 音訊會在 mux 時自動轉為 Opus
-  （需 ffmpeg 含 `libopus`；轉換位元率可用 `--audio-bitrate` 指定）；容器請用
-  `--container webm`（aomenc 的 `--webm` 會被自動忽略）。
-- **`file` 輸入模式**（`--aomenc-input file`）會產生等於各 segment 原始大小的暫存
-  `.y4m` 檔；encode 成功後自動刪除。
-- **Fast count 模式**（`--fast-count`）信任 container 的 frame 數並停用 VFR 偵測；
-  只適用於確定是 CFR 的檔案。
-- 工作目錄一次只能由一個執行例使用。
-- 部分 aomenc build（Windows 為甚）的 good-quality 模式在 **stdin 輸入**時會當機
-  （用檔案輸入正常）；`auto` 在 Windows 上預設已走 `file` 模式，其他平台若遇到也會
-  自動 fallback，代價是暫存檔較大。某些 build 對**極短影片**也可能在 good 模式當機
-  ——這與本工具無關（直接跑 aomenc 也一樣）。
-- 完整的 `aomenc` CLI（colors、`--threads`、pass 處理）無法在開發機離線完整驗證；
-  工具只硬編碼穩定的 aomenc 介面，其餘參數原樣透傳。請先在目標機執行 `aomp --check-env`。
+- **`--fast-count`** 信任 container 的 frame 數並停用 VFR 偵測；只適用於確定是
+  CFR 的檔案。
+- **`file` 輸入模式**（及 Windows 的 `auto` 預設）會產生等於各 segment 原始大小的
+  暫存 `.y4m` 檔；encode 成功後自動刪除。
+- **workdir** 一次只能由一個執行例使用。
+
+技術面限制（aomenc stdin 當機、attachments 不保留、完整 decode 驗證耗時等）與詳細
+說明見 [docs/DESIGN.md §5](docs/DESIGN.md)。
