@@ -240,6 +240,55 @@ IVF 檔案存在**且**符合記錄的 size + SHA-256 的 segment 會被略過�
 
 ---
 
+## 批次編碼（整個資料夾 / 多個檔案）
+
+`aomp` 一次只接受單一輸入。要一次轉整個資料夾（或一連串檔案），專案提供兩支
+行為相同的包裝腳本：
+
+| 平台 | 腳本 | 範例 |
+|---|---|---|
+| Linux / macOS | `bin/batch.sh` | `./bin/batch.sh ./videos` |
+| Windows（PowerShell 7+） | `bin/batch.ps1` | `pwsh bin/batch.ps1 C:\videos` |
+
+行為重點：
+
+- 每個輸入資料夾**只掃當層**（不遞迴）。輸出放在該資料夾的**兄弟資料夾**
+  `<資料夾名>_out`（例如 `./videos` → `./videos_out/`），不同資料夾的同名檔案
+  不會互相覆蓋；單獨指定的檔案則輸出在原始檔旁邊。
+- 輸出檔名為 `<basename>.av1.mkv`。輸出已存在就**跳過**，所以重跑同一命令只會
+  補齊缺失的輸出；未完成但留有 `<output>.work/manifest.json` 的檔案會自動續傳。
+- 檔案依名稱排序、**逐檔執行**（一次只跑一個 aomp；`-w` 預設等於核心數，避免
+  多檔並行搶 CPU）。
+- 單檔失敗會記入失敗清單並繼續下一個，最後印出 `done: ok=... failed=... skipped=...`
+  總結並以 exit 1 結束。
+
+```bash
+# Linux
+./bin/batch.sh ./videos ./backup          # 兩資料夾各自輸出到 videos_out/、backup_out/
+./bin/batch.sh clip1.mkv clip2.mkv        # 明確指定個別檔案
+./bin/batch.sh ./videos -w 8              # 每個檔案 8 workers
+./bin/batch.sh ./videos --dry-run         # 先印出將執行的指令，不實際執行
+./bin/batch.sh ./videos -a "--cpu-used=8 --end-usage=q --cq-level=35"  # 覆寫 aomenc 參數
+./bin/batch.sh ./videos -x ts -x m2ts     # 追加要收的副檔名
+
+# Windows（PowerShell）
+pwsh bin/batch.ps1 C:\videos -Workers 8
+pwsh bin/batch.ps1 C:\videos -DryRun
+```
+
+| 選項 | 說明 |
+|---|---|
+| `-o, --out DIR`（ps1：`-Out`） | 所有輸出集中到單一資料夾（預設為每個輸入資料夾的 `<資料夾名>_out`） |
+| `-w, --workers N`（ps1：`-Workers`） | 每個檔案的 aomp workers（預設＝核心數） |
+| `-x, --ext EXT`（ps1：`-Ext`） | 追加要收的副檔名（預設 mp4 mkv mov avi m4v ts m2ts webm wmv flv mpg mpeg vob） |
+| `-a, --aomenc-args S`（ps1：`-AomencArgs`） | 覆寫預設 aomenc 參數（預設 `--cpu-used=6 --end-usage=q --cq-level=30`） |
+| `--aomp-flag FLAG`（ps1：`-AompFlag`） | 透傳給每次 aomp 呼叫的旗標（可重複，例：`--keep-temp`） |
+| `--dry-run`（ps1：`-DryRun`） | 只印出將執行的指令，不執行 |
+| `--log FILE`（ps1：`-Log`） | log 檔（預設 `batch.log`，寫在目前目錄） |
+| `--failed FILE`（ps1：`-Failed`） | 失敗清單（預設 `batch.failed.txt`，寫在目前目錄） |
+
+---
+
 ## 運作原理
 
 1. **分析** — ffprobe 讀取 duration、frame rate、尺寸、pixel format、
