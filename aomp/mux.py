@@ -129,6 +129,7 @@ def _mux_with_subtitles(cfg, manifest, out):
     cmd += ["-f", "matroska", step1]
     _run(cfg, cmd, "mux_step1.log", step1)
 
+    keep_step1 = True
     try:
         base, sub_start = stream_start_times(cfg.ffprobe, cfg.input)
         cmd = _base_cmd(cfg)
@@ -142,6 +143,9 @@ def _mux_with_subtitles(cfg, manifest, out):
         cmd += ["-map_chapters", "0", "-map_metadata", "0", "-c", "copy"]
         cmd += ["-f", "matroska", out]
         _run(cfg, cmd, "mux_step2.log", out)
+        keep_step1 = False
     finally:
-        if os.path.exists(step1):
+        # On failure the work directory is kept as well (resume), and
+        # mux_step2.log refers to this file, so leave it for debugging.
+        if not keep_step1 and os.path.exists(step1):
             os.remove(step1)

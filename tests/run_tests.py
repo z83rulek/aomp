@@ -611,6 +611,35 @@ def test_mux_two_pass(tmp):
     check("mux_step1_removed",
           not os.path.exists(os.path.join(segs, "mux_video_audio.mkv")), "left over")
 
+    # A failing second pass must leave the intermediate behind (the work
+    # directory is kept on failure, and mux_step2.log refers to that file).
+    def fail_second(cmd, logfile=None):
+        calls.append(list(cmd))
+        if len(calls) == 2:
+            return 1
+        open(cmd[-1], "wb").write(b"\x1aE\xdf\xa3fake")
+        return 0
+
+    calls.clear()
+    try:
+        muxmod.run_checked = fail_second
+        muxmod.stream_start_times = lambda ffprobe, path: (4200.0, 4200.083411)
+        try:
+            muxmod.mux(Cfg(), manifest, os.path.join(tmp, "mux_fail.mkv"), "mkv")
+            raised = False
+        except muxmod.MuxError:
+            raised = True
+    finally:
+        muxmod.run_checked = real_run
+        muxmod.stream_start_times = real_starts
+    check("mux_step2_failure_raises", raised, "no MuxError")
+    check("mux_step1_kept_on_failure",
+          os.path.exists(os.path.join(segs, "mux_video_audio.mkv")), "intermediate gone")
+    try:
+        os.remove(os.path.join(segs, "mux_video_audio.mkv"))
+    except OSError:
+        pass
+
     # No subtitle stream -> single pass, no extra work.
     calls.clear()
     try:
