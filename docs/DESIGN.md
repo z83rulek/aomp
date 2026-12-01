@@ -323,6 +323,40 @@ positional token（但 `-w/-h/-t/-b/-p` 等短參數的值除外）。`--passes=
 - attachments（內嵌字型）不保留。
 - ffprobe/framecrc 的完整 decode 驗證對極長影片需要一至數分鐘（正確性優先）。
 
+### 5.1 已評估但未實作的啟動優化
+
+probe（權威 frame 數 + VFR）已經是 `-count_frames -threads min(cpu,32)`：907 s 的 1080p
+H.264 實測 273 s → 15 s。以下兩項還能再省，但都**尚未實作**：
+
+**② demux-only 掃描（約再快 8 倍，整體約 130×）**
+
+新增 `media.scan_packets(ffprobe, path)`，用一次
+`ffprobe -select_streams v:0 -show_entries packet=pts_time,flags -of csv=p=0` 同時取得
+frame 數（行數）、VFR 判定（PTS 排序後餵 `_vfr_from_pts()`）與 keyframe 清單（`K` flag），
+取代現在「`analyze_frames()` 全檔解碼 + `keyframe_times()` 再掃一次全檔」的兩趟。
+
+- 依據：5 個實檔上 `-count_packets` 與解碼計數完全相同（21766 / 21128 / 2208 / 3834 / 4692），
+  且 packet PTS 排序後與 frame PTS 逐值相同（multiset identical）。
+- 風險：**封包數 ≠ 可解碼幀數**。標頭/內容不符或封包損壞時 demux 會多算，而這正是現行
+  decode 路徑能提早攔下的情況。segment 端 `ivf_frame_count()` 仍會抓到（`got != seg.frames`
+  → 該 segment 失敗、exit 1 可續傳），所以不會靜默產出壞檔，但會從「啟動就報錯」變成
+  「跑到編碼階段才失敗」。
+- 必須搭配：`--strict-count`（強制走 decode 路徑）＋ 自動回退
+  （`|packet_count - duration × fps| > 1%` 就 fallback 到解碼計數；`duration` 由
+  `probe_input()` 已有，判斷免費）。
+- 前置驗證：對實際素材全量比對 packet 數 vs 解碼數（XD295 上 94 檔 / 43885 s 約 15 分鐘），
+  全數一致才值得信任這個預設。
+
+**③ probe 結果快取**
+
+以 `(路徑, size, mtime_ns)` 為 key，把 frame 數 / VFR / keyframe 清單寫進
+`<output>.work/probe.json`。`cli.run()` 目前是「先 probe 再載入 manifest」，所以續傳與
+`batch.sh` 重跑都會重付一次 probe；快取後只省這兩種情況，第一次跑仍有成本。
+
+- 風險：快取失效條件要含 aomp 版本與影響結果的參數（`-threads`、`--strict-count`），
+  否則換版本後會沿用舊值；manifest 已有 `args_hash` 可複用同一機制。
+- 注意：workdir 在輸出旁，使用者刪掉 `<output>.work` 就得重 probe（可接受）。
+
 ---
 
 ## 6. 檔案清單
