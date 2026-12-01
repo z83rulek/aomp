@@ -347,6 +347,10 @@ threads 上限（auto 夾到 64、超限 exit 2）。
 - **`file` 輸入模式**（及 Windows 的 `auto` 預設）會產生等於各 segment 原始大小的
   暫存 `.y4m` 檔；encode 成功後自動刪除。
 - **workdir** 一次只能由一個執行例使用。
+- **含字幕的輸入**（通常是 PGS）會分兩段 mux：先 video+audio、再掛字幕。這是必要的，
+  否則字幕封包會讓 Matroska 的 cluster 順序錯亂，導致「拖曳到某些區間明明有畫面卻沒有
+  聲音」（線性播放正常）。代價是多一次 stream copy 的時間（秒級，不重編）。原因與實測
+  見 [docs/DESIGN.md §2.5](docs/DESIGN.md)。
 
 技術面限制（aomenc stdin 當機、attachments 不保留、完整 decode 驗證耗時等）與詳細
 說明見 [docs/DESIGN.md §5](docs/DESIGN.md)。

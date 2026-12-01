@@ -124,6 +124,19 @@ Y4M pipe（stdin，靠 magic 自動偵測）。仍有 build 吃 stdin 當機時�
   `-r <fps>`（精確分數格式，如 `-r 24000/1001`）強制 output frame rate。
 - 字幕/chapters/metadata/SAR 全部從原檔 stream copy 保留：
   `-map 0:v:0 -map 1:a? -map 1:s? -map 1:d? -map_chapters 1 -map_metadata 1`。
+- **有字幕時分兩段 mux**（`mux._mux_with_subtitles`，2026-12-01 修正）：第一段只混
+  video+audio（+chapters/metadata），第二段才 `-map 0 -map 1:s? -map 1:d? -c copy`
+  掛上字幕。原因：PGS 封包稀疏、且 **dts 比 pts 早約 65 ms**（來源實測
+  `pts=4200.083411, dts=4200.018589`），單趟混流時 ffmpeg 的交錯器會把它們扣到檔尾才寫，
+  後面那批封包自成一個 cluster、Timecode 被打回更早的值 → **cluster 順序倒退**
+  （130 s 檔案實測 `119.981s → 0.876s`）。Cues 只索引 video/subtitle，播放器 seek 到
+  受影響區間會只解到 video、**完全沒有聲音**（1422 s 檔案實測 seek 69–100 s 得到 0 bytes
+  音訊），線性播放則正常（demuxer 會依時間戳排序）。移除字幕 mapping 或改成兩段式都能
+  讓 cluster 恢復單調。
+- 第二段的字幕輸入要位移 `(字幕 start_time − 檔案 start_time)`：ffmpeg 會用「字幕 stream
+  自己的 start_time」歸零這個只有字幕的輸入，不補償的話 PGS 會早 `(sub−file)`（S2 素材
+  實測 83 ms）。位移量由 `media.stream_start_times()` 取得。
+- 沒有字幕時（例如 ch2 的素材）維持單趟 mux，cluster 本來就正常。
 - 音訊處理（`mux._audio_args`）：純 Opus → `-c:a copy`；否則一律 `-c:a libopus`
   重編為 Opus（位元率預設 = `channels × 48k`、至少 64k，可用 `--audio-bitrate N`
   覆寫）。原因是 `pcm_bluray` 等 codec 沒有 Matroska tag、WebM 也只接受

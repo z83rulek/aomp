@@ -547,6 +547,84 @@ def test_progress_block(tmp):
     check("progress_ends_with_newline", text.endswith("\n"), repr(text[-20:]))
 
 
+def test_mux_two_pass(tmp):
+    """Subtitles must be attached in a second pass: mixing sparse PGS packets
+    into the video/audio interleave scrambles the cluster order and seeking
+    into that range plays video without audio (measured on S2 material)."""
+    import aomp.mux as muxmod
+    from fractions import Fraction
+
+    segs = os.path.join(tmp, "mux_segs")
+    os.makedirs(segs, exist_ok=True)
+    logs = os.path.join(tmp, "mux_logs")
+    os.makedirs(logs, exist_ok=True)
+    ivf = os.path.join(segs, "seg_000000.ivf")
+    open(ivf, "wb").write(b"DKIF" + b"\0" * 60)
+
+    class Cfg:
+        ffmpeg = FFMPEG
+        ffprobe = FFPROBE
+        input = os.path.join(tmp, "mux_src.mkv")
+        segments_dir = segs
+        logs_dir = logs
+        audio_bitrate = None
+        sar = None
+        width = 320
+        height = 180
+        fps = Fraction(24, 1)
+
+    manifest = {
+        "segments": [{"index": 0, "ivf": "seg_000000.ivf"}],
+        "media": {"audio": [], "subtitle_count": 1},
+    }
+
+    calls = []
+    real_run = muxmod.run_checked
+    real_starts = muxmod.stream_start_times
+
+    def fake_run(cmd, logfile=None):
+        calls.append(list(cmd))
+        path = cmd[-1]
+        if path.endswith(".mkv"):
+            open(path, "wb").write(b"\x1aE\xdf\xa3fake")
+        return 0
+
+    try:
+        muxmod.run_checked = fake_run
+        muxmod.stream_start_times = lambda ffprobe, path: (4200.0, 4200.083411)
+        out = os.path.join(tmp, "mux_out.mkv")
+        muxmod.mux(Cfg(), manifest, out, "mkv")
+    finally:
+        muxmod.run_checked = real_run
+        muxmod.stream_start_times = real_starts
+
+    check("mux_two_passes", len(calls) == 2, str(len(calls)))
+    step1, step2 = calls[0], calls[1]
+    check("mux_step1_skips_subs", "1:s?" not in step1, " ".join(step1[-6:]))
+    check("mux_step1_is_matroska", step1[-3:-1] == ["-f", "matroska"], " ".join(step1[-4:]))
+    check("mux_step2_adds_subs", "1:s?" in step2, " ".join(step2[-8:]))
+    check("mux_step2_copies", "-c" in step2 and "copy" in step2, " ".join(step2[-8:]))
+    idx = step2.index("-itsoffset") if "-itsoffset" in step2 else -1
+    check("mux_step2_shifts_subs",
+          idx >= 0 and abs(float(step2[idx + 1]) - 0.083411) < 1e-6,
+          step2[idx:idx + 2] if idx >= 0 else "no -itsoffset")
+    check("mux_step1_removed",
+          not os.path.exists(os.path.join(segs, "mux_video_audio.mkv")), "left over")
+
+    # No subtitle stream -> single pass, no extra work.
+    calls.clear()
+    try:
+        muxmod.run_checked = fake_run
+        muxmod.stream_start_times = lambda ffprobe, path: (4200.0, None)
+        muxmod.mux(Cfg(), {"segments": manifest["segments"],
+                           "media": {"audio": [], "subtitle_count": 0}},
+                   os.path.join(tmp, "mux_out2.mkv"), "mkv")
+    finally:
+        muxmod.run_checked = real_run
+        muxmod.stream_start_times = real_starts
+    check("mux_single_pass_without_subs", len(calls) == 1, str(len(calls)))
+
+
 def test_reconcile_rejects_empty_segment(tmp):
     """A 'done' segment whose IVF holds no frames (e.g. left behind by an old
     aomenc 2-pass-on-pipe run) must be re-encoded on resume, never reused."""
@@ -886,7 +964,8 @@ def main():
         test_audio_args_bitrate, test_audio_bitrate_option,
         test_ivf_frame_count_unit, test_empty_ivf_segment_fails,
         test_pass_count_always_explicit, test_pipe_twopass_rejected,
-        test_thread_limits, test_probe_threads, test_progress_block, test_reconcile_rejects_empty_segment,
+        test_thread_limits, test_probe_threads, test_progress_block,
+        test_mux_two_pass, test_reconcile_rejects_empty_segment,
     ]
     t0 = time.time()
     for t in tests:

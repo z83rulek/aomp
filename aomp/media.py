@@ -148,6 +148,46 @@ def probe_input(ffprobe, path):
     )
 
 
+def stream_start_times(ffprobe, path):
+    """Return (file_start, subtitle_start) from the container headers.
+
+    subtitle_start is None when the input has no subtitle stream. The muxer uses
+    the difference to keep copied subtitles aligned when they are attached in a
+    second pass (see mux._mux_with_subtitles): ffmpeg normalises a subtitle-only
+    input by the subtitle stream's own start_time, so without the shift PGS
+    lands (subtitle_start - file_start) too early.
+    """
+    cmd = [
+        ffprobe, "-v", "error",
+        "-show_entries", "format=start_time:stream=codec_type,start_time",
+        "-of", "json", path,
+    ]
+    rc, out, err = run_capture(cmd)
+    if rc != 0:
+        return 0.0, None
+
+    def _num(v):
+        try:
+            return float(v)
+        except (TypeError, ValueError):
+            return None
+
+    data = json.loads(out.decode("utf-8", "replace"))
+    streams = data.get("streams") or []
+    base = _num((data.get("format") or {}).get("start_time"))
+    if base is None:
+        others = [_num(s.get("start_time")) for s in streams
+                  if s.get("codec_type") != "subtitle"]
+        others = [v for v in others if v is not None]
+        base = min(others) if others else 0.0
+    sub = None
+    for s in streams:
+        if s.get("codec_type") == "subtitle":
+            sub = _num(s.get("start_time"))
+            break
+    return base, sub
+
+
 def keyframe_times(ffprobe, path):
     """Return (video_start_time, [relative keyframe times in seconds]).
 
