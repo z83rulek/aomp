@@ -654,6 +654,48 @@ def test_mux_two_pass(tmp):
     check("mux_single_pass_without_subs", len(calls) == 1, str(len(calls)))
 
 
+def test_verify_duration_tolerance(tmp):
+    """The container duration is the end of the longest track (usually audio),
+    so it must not be compared against the video-only span with a 1.5-frame
+    tolerance: a few tens of ms of audio priming/padding used to fail a
+    perfectly good mux (measured 67 ms on a synthetic 8 s clip)."""
+    import aomp.verify as verify
+    from fractions import Fraction
+
+    src = os.path.join(tmp, "dur_in.mkv")
+    r = run([FFMPEG, "-hide_banner", "-loglevel", "error", "-y",
+             "-f", "lavfi", "-t", "8", "-i", "testsrc2=size=320x180:rate=24",
+             "-f", "lavfi", "-t", "8.15", "-i", "sine=frequency=440:sample_rate=48000",
+             "-map", "0:v", "-map", "1:a",
+             "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", src])
+    assert r.returncode == 0, r.stderr
+    dur = float(run([FFPROBE, "-v", "error", "-show_entries", "format=duration",
+                     "-of", "default=nw=1:nk=1", src]).stdout.strip() or 0)
+    check("verify_duration_setup", dur > 8.10, f"container {dur:.3f}s")
+
+    class Media:
+        width = 320
+        height = 180
+        fps = Fraction(24, 1)
+        frame_count = 192
+        audio = []
+        duration = dur
+
+    class Cfg:
+        ffprobe = FFPROBE
+        ffmpeg = FFMPEG
+
+    report = verify.verify_output(Cfg(), Media(), src, "mkv")
+    checks = {c["name"]: c for c in report["checks"]}
+    d = checks.get("duration")
+    check("verify_duration_accepts_audio_padding", bool(d and d["ok"]),
+          d["detail"] if d else "no duration check")
+    check("verify_duration_detail_shows_both",
+          bool(d) and "video" in d["detail"], d["detail"] if d else "")
+    check("verify_frame_count_still_enforced",
+          "decode_and_frame_count" in checks, str(sorted(checks)))
+
+
 def test_reconcile_rejects_empty_segment(tmp):
     """A 'done' segment whose IVF holds no frames (e.g. left behind by an old
     aomenc 2-pass-on-pipe run) must be re-encoded on resume, never reused."""
@@ -994,7 +1036,7 @@ def main():
         test_ivf_frame_count_unit, test_empty_ivf_segment_fails,
         test_pass_count_always_explicit, test_pipe_twopass_rejected,
         test_thread_limits, test_probe_threads, test_progress_block,
-        test_mux_two_pass, test_reconcile_rejects_empty_segment,
+        test_mux_two_pass, test_verify_duration_tolerance, test_reconcile_rejects_empty_segment,
     ]
     t0 = time.time()
     for t in tests:

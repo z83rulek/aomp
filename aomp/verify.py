@@ -82,11 +82,26 @@ def verify_output(cfg, media, out, container):
         odur = float(fmt.get("duration") or 0)
     except (ValueError, TypeError):
         pass
+    # The container duration is the end of the *longest* track, which is usually
+    # the audio: source priming plus the target codec's padding make it run a
+    # little past the last video frame (measured 7-67 ms on real material). So
+    # compare against whichever of the two references is larger, and allow two
+    # frames or 250 ms - real damage (dropped frames, truncation) is seconds.
     if odur and media.frame_count > 0 and media.fps > 0:
-        expected = media.frame_count / float(media.fps)
-        tol = max(1.5 / float(media.fps), 0.05)
-        check("duration", abs(odur - expected) <= tol,
-              f"{odur:.4f} vs {expected:.4f} (tol {tol:.4f})")
+        video_span = media.frame_count / float(media.fps)
+        src_dur = float(getattr(media, "duration", 0) or 0)
+        tol = max(2.0 / float(media.fps), 0.25)
+        # The output may legitimately match either reference: the video-derived
+        # span (e.g. after --allow-cfr-convert re-times the input) or the source
+        # length (audio priming/padding makes the container a little longer than
+        # the last video frame). Accept whichever is closer; a truncated or
+        # frame-dropping output is far from both.
+        best = abs(odur - video_span)
+        if src_dur > 0:
+            best = min(best, abs(odur - src_dur))
+        check("duration", best <= tol,
+              f"{odur:.4f} vs video {video_span:.4f} / source {src_dur:.4f} "
+              f"(closest {best:.4f}, tol {tol:.4f})")
     else:
         check("duration", False, f"cannot compare durations ({odur!r}, frames={media.frame_count})")
 

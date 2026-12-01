@@ -184,7 +184,14 @@ Y4M pipe（stdin，靠 magic 自動偵測）。仍有 build 吃 stdin 當機時�
 3. audio stream：數量一致；Opus 來源比對 sample rate 與 channels，非 Opus 來源
    預期為 48kHz Opus（channel 數一致）
 4. **完整 decode**（`-f framecrc`）：frame 數必須等於來源 frame 數（同時驗證可解碼性）
-5. duration 以 `frame_count / fps` 為基準（比對 container duration，容差 1.5 frame）
+5. duration 比對「影片推算長度 `frame_count / fps`」與「來源 container duration」兩者
+   **取較接近的一個**，容差 = `max(2 frame, 250 ms)`。為什麼不能只比 `frame_count / fps`：
+   輸出 container 的長度是「**最長那一條軌**的結束點」，通常是音訊，而音訊會因為來源
+   priming 與目標 codec 的 padding 比最後一個 video frame 多出幾十 ms（實測 7–67 ms）；
+   舊的「1.5 frame」容差（24 fps 只有 62.5 ms）會把正常成品判成失敗，batch 於是反覆重跑
+   同一支。為什麼也不能只比來源長度：`--allow-cfr-convert` 會把 VFR 重新定時，輸出長度
+   等於 `frame_count / fps`、與來源差很多。真正的損壞（掉幀、截斷）兩個基準都對不上，
+   而精確的 frame 數由第 4 點負責。
 
 ### 2.9 來源處理與正確性備註
 
