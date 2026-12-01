@@ -75,6 +75,9 @@ Y4M pipe（stdin，靠 magic 自動偵測）。仍有 build 吃 stdin 當機時�
   273s → 15.5s，且 `nb_read_frames` 在 threads 1/4/8/16/32/auto 下逐值相同（只影響速度）。
   上限 32 是因為再上去收益趨平、只有記憶體上升；probe 只在每個輸入跑一次、發生在
   segment worker 啟動之前，所以不會與 `--workers × --threads` 搶核心。
+  注意 MPEG-TS 有 program 結構，ffprobe 會把 stream **同時列在 `programs[].streams[]`
+  與頂層 `streams[]`**，`-of default` 因此把同一個數字印兩次（MKV 只印一次）；
+  `count_frames()` 以「所有非空行去重後必須只有一個值」解析，衝突就報錯而不是猜。
 - **切割邊界**：以 **frame index** 為單位（`[start_frame, end_frame)`），不依賴粗略時間切割。
   `frames_per_segment = round(fps × segment_duration)`，最後一段取餘數。
 - **keyframe + residual seek**：快速 seek 到「目標時間前最近的 keyframe」，

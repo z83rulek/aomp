@@ -508,6 +508,26 @@ def test_probe_threads(tmp):
     check("probe_cmd_threads_in_range",
           bool(seen) and all(1 <= v <= PROBE_MAX_THREADS for v in seen), str(seen))
 
+    # MPEG-TS exposes its stream under programs[] as well as streams[], so
+    # ffprobe prints the same count twice; identical repeats are fine, a
+    # conflict is a hard error rather than a silently wrong frame count.
+    media.run_capture = lambda cmd: (0, b"48\n48\n", b"")
+    try:
+        deduped = media.count_frames("ffprobe", "in.ts")
+    finally:
+        media.run_capture = real
+    check("probe_count_frames_accepts_program_duplicate", deduped == 48, str(deduped))
+
+    media.run_capture = lambda cmd: (0, b"48\n47\n", b"")
+    try:
+        media.count_frames("ffprobe", "in.ts")
+        conflict = "no error"
+    except media.MediaError:
+        conflict = "MediaError"
+    finally:
+        media.run_capture = real
+    check("probe_count_frames_rejects_conflict", conflict == "MediaError", conflict)
+
 
 def test_reconcile_rejects_empty_segment(tmp):
     """A 'done' segment whose IVF holds no frames (e.g. left behind by an old

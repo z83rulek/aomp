@@ -198,6 +198,14 @@ def count_frames(ffprobe, path):
             "frame count failed:\n%s" % err.decode("utf-8", "replace").strip()
         )
     txt = out.decode("utf-8", "replace").strip()
+    # ffprobe prints the entry once per matching section: MPEG-TS inputs expose
+    # their streams both under programs[] and at the top level, so the same
+    # count is emitted twice. Accept repeated identical values, reject conflicts.
+    vals = {line.strip() for line in txt.splitlines() if line.strip()}
+    if len(vals) != 1:
+        raise MediaError("could not determine frame count (ffprobe returned %r)"
+                         % sorted(vals))
+    txt = vals.pop()
     if not txt.isdigit():
         raise MediaError("could not determine frame count (ffprobe returned %r)" % txt)
     return int(txt)
