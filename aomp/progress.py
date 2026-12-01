@@ -8,7 +8,7 @@ import time
 from .util import human_duration
 
 BAR_WIDTH = 50
-LINES = 4
+LINES = 3
 
 
 class Progress:
@@ -33,14 +33,12 @@ class Progress:
         if rate > 0:
             rem = max(0, state["total_frames"] - state["frames_done"]) / rate
             eta = human_duration(rem)
-        active = ", ".join(f"seg {i}" for i in sorted(state["running"].values())) or "none"
         return (
             f"Segments: {state['total']}   Completed: {state['done']}   "
             f"Running: {len(state['running'])}   Pending: {state['pending']}   Failed: {state['failed']}\n"
             f"Frames: {state['frames_done']}/{state['total_frames']} ({pct:.0f}%)   "
             f"Speed: {rate:.2f} fps   ETA: {eta}\n"
             f"[{bar}] {pct:.0f}%\n"
-            f"active: {active}\n"
         )
 
     def _rewind(self):

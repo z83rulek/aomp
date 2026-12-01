@@ -529,6 +529,24 @@ def test_probe_threads(tmp):
     check("probe_count_frames_rejects_conflict", conflict == "MediaError", conflict)
 
 
+def test_progress_block(tmp):
+    """The progress block must stay at LINES lines (the TTY rewind depends on it)
+    and must not list every running segment - with 64 workers that line is long
+    enough to wreck the log."""
+    from aomp.progress import LINES, Progress
+
+    p = Progress(enabled=False)
+    state = {"total": 120, "done": 40, "failed": 0, "pending": 58,
+             "frames_done": 480000, "total_frames": 1440000, "elapsed": 600.0,
+             "running": {i: i for i in range(35, 99)}}
+    text = p._format(state)
+    lines = text.splitlines()
+    check("progress_line_count", len(lines) == LINES, f"{len(lines)} lines != LINES {LINES}")
+    check("progress_no_active_line", "active" not in text.lower(), text.replace("\n", " | "))
+    check("progress_running_count", "Running: 64" in text, text.replace("\n", " | "))
+    check("progress_ends_with_newline", text.endswith("\n"), repr(text[-20:]))
+
+
 def test_reconcile_rejects_empty_segment(tmp):
     """A 'done' segment whose IVF holds no frames (e.g. left behind by an old
     aomenc 2-pass-on-pipe run) must be re-encoded on resume, never reused."""
@@ -868,7 +886,7 @@ def main():
         test_audio_args_bitrate, test_audio_bitrate_option,
         test_ivf_frame_count_unit, test_empty_ivf_segment_fails,
         test_pass_count_always_explicit, test_pipe_twopass_rejected,
-        test_thread_limits, test_probe_threads, test_reconcile_rejects_empty_segment,
+        test_thread_limits, test_probe_threads, test_progress_block, test_reconcile_rejects_empty_segment,
     ]
     t0 = time.time()
     for t in tests:
