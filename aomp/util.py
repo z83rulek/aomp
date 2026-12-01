@@ -12,6 +12,13 @@ from fractions import Fraction
 # values at encoder init ("g_threads out of range [..MAX_NUM_THREADS]").
 AOMENC_MAX_THREADS = 64
 
+# ffprobe's -threads defaults to a single decode thread, so -count_frames on a
+# long 1080p input spends minutes of wall time while the rest of the machine
+# idles. Probing happens once per input, before any segment worker starts, so
+# it may use a generous number of cores; past ~32 the scan levels off and only
+# memory use keeps growing.
+PROBE_MAX_THREADS = 32
+
 
 def run_capture(cmd):
     p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -96,6 +103,19 @@ def auto_threads(cpu_count, workers):
     rejected by aomenc on every segment, so clamp it here.
     """
     return max(1, min((cpu_count or 1) // max(1, workers), AOMENC_MAX_THREADS))
+
+
+def probe_threads(cpu_count=None):
+    """Decode thread count for ffprobe's frame scan, capped at PROBE_MAX_THREADS.
+
+    ffprobe does not pick a thread count on its own (-threads defaults to 1),
+    which makes the authoritative frame count the dominant startup cost: ~273s
+    for a 907s 1080p H.264 file versus ~15s with 32 threads on a 128-core host.
+    The value only changes speed, never the resulting frame count.
+    """
+    if cpu_count is None:
+        cpu_count = os.cpu_count() or 1
+    return max(1, min(int(cpu_count), PROBE_MAX_THREADS))
 
 
 def human_duration(sec):

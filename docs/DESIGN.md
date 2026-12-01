@@ -70,6 +70,11 @@ Y4M pipe（stdin，靠 magic 自動偵測）。仍有 build 吃 stdin 當機時�
 ### 2.2 Frame-accurate 切割
 
 - **權威 frame 數**：`ffprobe -count_frames` 完整 decode 一次，得到 `nb_read_frames`。
+  ffprobe 解碼執行緒預設是 **1**（不像多數工具有 auto），所以命令一律明確帶
+  `-threads <min(cpu_count, 32)>`（`util.probe_threads()`）：907s 的 1080p H.264 實測
+  273s → 15.5s，且 `nb_read_frames` 在 threads 1/4/8/16/32/auto 下逐值相同（只影響速度）。
+  上限 32 是因為再上去收益趨平、只有記憶體上升；probe 只在每個輸入跑一次、發生在
+  segment worker 啟動之前，所以不會與 `--workers × --threads` 搶核心。
 - **切割邊界**：以 **frame index** 為單位（`[start_frame, end_frame)`），不依賴粗略時間切割。
   `frames_per_segment = round(fps × segment_duration)`，最後一段取餘數。
 - **keyframe + residual seek**：快速 seek 到「目標時間前最近的 keyframe」，

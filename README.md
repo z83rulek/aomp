@@ -172,6 +172,11 @@ stream copy，不做轉換。轉換位元率預設為 `max(64, 最大頻道數 �
 明確指定超過 64 的值（不論 `--threads` 或 `--aomenc-args --threads=`）會在啟動時被
 拒絕（exit 2），而不是每個 segment 各失敗一次。
 
+啟動時的 frame 數 probe（`ffprobe -count_frames`）有自己的 thread 數：`min(cpu_count, 32)`，
+與 `--workers`/`--threads` 無關（每個輸入檔只跑一次，早於 segment worker 啟動）。
+ffprobe 的解碼執行緒預設是 1，所以這個值只影響速度，不影響計數結果：907 秒的 1080p
+H.264 實測 273 秒 → 15.5 秒，`nb_read_frames` 完全相同。
+
 ### aomenc 輸入模式
 
 `aomp` 一律用 Y4M 餵給 aomenc。現代 libaom（>= v1.0.0）已移除 `--y4m` flag，

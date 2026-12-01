@@ -463,6 +463,52 @@ def test_thread_limits(tmp):
           bool(vals) and all(1 <= v <= 64 for v in vals), str(vals))
 
 
+def test_probe_threads(tmp):
+    """ffprobe decodes with a single thread by default, so the frame scan must
+    ask for more (capped) without changing the count it reports."""
+    import aomp.media as media
+    from aomp.util import PROBE_MAX_THREADS, probe_threads
+
+    check("probe_max_threads", PROBE_MAX_THREADS == 32, str(PROBE_MAX_THREADS))
+    check("probe_threads_128c", probe_threads(128) == 32, str(probe_threads(128)))
+    check("probe_threads_2c", probe_threads(2) == 2, str(probe_threads(2)))
+    check("probe_threads_1c", probe_threads(1) == 1, str(probe_threads(1)))
+    check("probe_threads_degenerate",
+          probe_threads(0) == 1 and 1 <= probe_threads(None) <= PROBE_MAX_THREADS,
+          f"{probe_threads(0)} {probe_threads(None)}")
+
+    cmds = []
+    real = media.run_capture
+
+    def fake(cmd):
+        cmds.append(list(cmd))
+        if any("frame=pts_time" in t for t in cmd):
+            body = {"streams": [{"nb_read_frames": "48"}],
+                    "frames": [{"pts_time": "0.000000"},
+                               {"pts_time": "0.041667"},
+                               {"pts_time": "0.083333"}]}
+            return 0, json.dumps(body).encode(), b""
+        return 0, b"48\n", b""
+
+    media.run_capture = fake
+    try:
+        counted = media.count_frames("ffprobe", "in.mkv")
+        analysed, vfr = media.analyze_frames("ffprobe", "in.mkv")
+    finally:
+        media.run_capture = real
+    check("probe_count_frames_value", counted == 48, str(counted))
+    check("probe_analyze_value", analysed == 48 and vfr is False, f"{analysed} {vfr}")
+
+    seen = []
+    for cmd in cmds:
+        if "-count_frames" not in cmd or "-threads" not in cmd:
+            continue
+        seen.append(int(cmd[cmd.index("-threads") + 1]))
+    check("probe_cmd_sets_threads_both_passes", len(seen) == 2, str(seen))
+    check("probe_cmd_threads_in_range",
+          bool(seen) and all(1 <= v <= PROBE_MAX_THREADS for v in seen), str(seen))
+
+
 def test_reconcile_rejects_empty_segment(tmp):
     """A 'done' segment whose IVF holds no frames (e.g. left behind by an old
     aomenc 2-pass-on-pipe run) must be re-encoded on resume, never reused."""
@@ -802,7 +848,7 @@ def main():
         test_audio_args_bitrate, test_audio_bitrate_option,
         test_ivf_frame_count_unit, test_empty_ivf_segment_fails,
         test_pass_count_always_explicit, test_pipe_twopass_rejected,
-        test_thread_limits, test_reconcile_rejects_empty_segment,
+        test_thread_limits, test_probe_threads, test_reconcile_rejects_empty_segment,
     ]
     t0 = time.time()
     for t in tests:

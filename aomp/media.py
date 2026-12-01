@@ -7,7 +7,7 @@ import os
 from dataclasses import dataclass, field
 from fractions import Fraction
 
-from .util import parse_fraction, run_capture
+from .util import parse_fraction, probe_threads, run_capture
 
 
 class MediaError(Exception):
@@ -186,7 +186,8 @@ def keyframe_times(ffprobe, path):
 
 def count_frames(ffprobe, path):
     cmd = [
-        ffprobe, "-v", "error", "-count_frames",
+        ffprobe, "-v", "error", "-threads", str(probe_threads()),
+        "-count_frames",
         "-select_streams", "v:0",
         "-show_entries", "stream=nb_read_frames",
         "-of", "default=nw=1:nk=1", path,
@@ -223,9 +224,12 @@ def analyze_frames(ffprobe, path):
 
     frame_count comes from -count_frames (authoritative). is_vfr is derived from
     presentation-order frame timestamps, which are immune to b-frame reordering.
+    Decoding is parallelised with -threads (see util.probe_threads) because
+    ffprobe would otherwise decode with a single thread.
     """
     cmd = [
-        ffprobe, "-v", "error", "-count_frames", "-select_streams", "v:0",
+        ffprobe, "-v", "error", "-threads", str(probe_threads()),
+        "-count_frames", "-select_streams", "v:0",
         "-show_entries", "stream=nb_read_frames:frame=pts_time",
         "-of", "json", path,
     ]
