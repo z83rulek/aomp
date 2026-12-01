@@ -8,6 +8,10 @@ import signal
 import subprocess
 from fractions import Fraction
 
+# libaom's av1/encoder/enc_enums.h: MAX_NUM_THREADS. aomenc rejects larger
+# values at encoder init ("g_threads out of range [..MAX_NUM_THREADS]").
+AOMENC_MAX_THREADS = 64
+
 
 def run_capture(cmd):
     p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -82,6 +86,16 @@ def parse_fraction(s):
         return Fraction(s)
     except (ValueError, ZeroDivisionError):
         return None
+
+
+def auto_threads(cpu_count, workers):
+    """Per-worker aomenc thread count, capped at libaom's MAX_NUM_THREADS.
+
+    The uncapped value is cpu_count // workers so that workers * threads does
+    not oversubscribe; on hosts with more than 64 cores that default would be
+    rejected by aomenc on every segment, so clamp it here.
+    """
+    return max(1, min((cpu_count or 1) // max(1, workers), AOMENC_MAX_THREADS))
 
 
 def human_duration(sec):

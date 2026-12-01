@@ -9,15 +9,15 @@ import sys
 import threading
 
 from . import __version__
-from .encode import EncodeConfig, JobManager
+from .encode import EncodeConfig, JobManager, ivf_frame_count
 from .manifest import args_hash, compatible, load, new, save
 from .media import (MediaError, analyze_frames, count_frames, keyframe_times,
                     probe_input, resolve_pix_fmt)
 from .mux import MuxError, mux
 from .progress import Progress
 from .segment import plan_segments
-from .util import (aomenc_supports_y4m, ffmpeg_supports_libopus, run_capture,
-                   sha256_file)
+from .util import (AOMENC_MAX_THREADS, aomenc_supports_y4m, auto_threads,
+                   ffmpeg_supports_libopus, run_capture, sha256_file)
 from .verify import verify_output
 
 _PRIMARIES = {
@@ -96,7 +96,8 @@ def parse_args(argv):
                    help="Opus bitrate in kbps for non-Opus audio converted during muxing "
                         "(default: auto, channels x 48k, min 64k)")
     p.add_argument("--threads", type=int, default=None,
-                   help="aomenc threads per worker (default: cpu_count // workers)")
+                   help=f"aomenc threads per worker (default: cpu_count // workers, "
+                        f"capped at {AOMENC_MAX_THREADS} = libaom MAX_NUM_THREADS)")
     p.add_argument("--aomenc-input", choices=("auto", "y4m", "raw", "file"), default="auto",
                    help="how to feed video to aomenc: auto (default) feeds Y4M (magic "
                         "auto-detected by modern builds), as a pipe on Linux/macOS and as "
@@ -173,6 +174,7 @@ def collect_aomenc_args(args):
 
     out = []
     has_threads = False
+    has_passes = False
     bit_depth = None
     passes = 1
     i = 0
@@ -207,6 +209,7 @@ def collect_aomenc_args(args):
             i += 1
             continue
         if name in ("--passes", "-p"):
+            has_passes = True
             try:
                 v = int(value) if has_value else 1
             except (TypeError, ValueError):
@@ -216,6 +219,15 @@ def collect_aomenc_args(args):
             passes = v
         if name in ("--threads", "-t"):
             has_threads = True
+            try:
+                tv = int(value) if has_value else None
+            except (TypeError, ValueError):
+                tv = None
+            if tv is not None and tv > AOMENC_MAX_THREADS:
+                raise ConfigError(
+                    f"aomenc option {name!r} value {tv} exceeds libaom's "
+                    f"MAX_NUM_THREADS ({AOMENC_MAX_THREADS})"
+                )
         if name in ("--bit-depth", "-b"):
             try:
                 bd = int(value) if has_value else None
@@ -234,7 +246,7 @@ def collect_aomenc_args(args):
         if next_is_value:
             out.append(toks[i])
             i += 1
-    return out, has_threads, bit_depth, passes
+    return out, has_threads, bit_depth, passes, has_passes
 
 
 def infer_color_args(media, existing):
@@ -263,7 +275,17 @@ def check_env(args):
         ("ffprobe", "ffprobe", ["-version"]),
         ("aomenc", "aomenc", ["--help"]),
     ):
-        exe = getattr(args, flag) or shutil.which(name)
+        explicit = getattr(args, flag)
+        if explicit:
+            # Resolve like a real run does (which_or -> absolute path); a bare
+            # relative path would otherwise fail here but work when encoding.
+            try:
+                exe = which_or(name, explicit)
+            except ConfigError as e:
+                rows.append((name, False, str(e), ""))
+                continue
+        else:
+            exe = shutil.which(name)
         if not exe:
             rows.append((name, False, "not found", ""))
             continue
@@ -369,6 +391,8 @@ def fresh_manifest(args, manifest_path, workdir, segments_dir, logs_dir, media, 
 
 
 def reconcile(manifest_path, m, segments_dir):
+    plan_frames = {s["index"]: s.get("frames")
+                   for s in (m.get("plan") or {}).get("segments") or []}
     changed = False
     for s in m["segments"]:
         if s["status"] == "done":
@@ -379,6 +403,12 @@ def reconcile(manifest_path, m, segments_dir):
                 ok = os.path.getsize(p) == s.get("size")
             if ok and s.get("sha256"):
                 ok = sha256_file(p) == s["sha256"]
+            if ok:
+                # Catches segments produced by an aomenc pass that wrote no
+                # frames (e.g. old workdirs from before the frame-count check).
+                expected = plan_frames.get(s["index"])
+                if expected is not None and ivf_frame_count(p) != expected:
+                    ok = False
             if not ok:
                 print(f"warning: segment {s['index']} is incomplete/corrupt; will re-encode")
                 s["status"] = "pending"
@@ -410,6 +440,13 @@ def run(args):
         raise ConfigError(f"input is not a regular file: {args.input}")
     if args.workers < 1:
         raise ConfigError("--workers must be >= 1")
+    if args.threads is not None:
+        if args.threads < 0:
+            raise ConfigError("--threads must be >= 0")
+        if args.threads > AOMENC_MAX_THREADS:
+            raise ConfigError(
+                f"--threads must be <= {AOMENC_MAX_THREADS} (libaom MAX_NUM_THREADS)"
+            )
     if args.segment_frames is not None and args.segment_frames < 1:
         raise ConfigError("--segment-frames must be >= 1")
     if args.segment_duration is not None and args.segment_duration <= 0:
@@ -494,7 +531,7 @@ def run(args):
 
     _, keyframes = keyframe_times(ffprobe, args.input)
 
-    aomenc_args, has_threads, bit_depth, passes = collect_aomenc_args(args)
+    aomenc_args, has_threads, bit_depth, passes, has_passes = collect_aomenc_args(args)
     pix_fmt, depth, note = resolve_pix_fmt(media.pix_fmt, bit_depth)
     if note:
         print("warning: " + note)
@@ -530,17 +567,26 @@ def run(args):
             y4m_input = True
             file_input = False
 
+    if passes >= 2 and not file_input:
+        raise ConfigError(
+            "2-pass encoding needs re-readable input: aomenc's second pass cannot "
+            "re-read a one-shot pipe and would silently write an empty segment. "
+            "Add --aomenc-input file (or drop -p 2)."
+        )
+
     deinterlace = media.field_order not in ("progressive", "unknown", "undetermined")
     if deinterlace:
         print("warning: input is interlaced; will deinterlace with yadif during extraction")
 
-    if args.threads is not None and args.threads < 0:
-        raise ConfigError("--threads must be >= 0")
     threads = args.threads
     if threads is None and not has_threads:
-        threads = max(1, (os.cpu_count() or 1) // args.workers)
+        wanted = (os.cpu_count() or 1) // max(1, args.workers)
+        threads = auto_threads(os.cpu_count(), args.workers)
         if not args.quiet:
             print(f"aomenc threads per worker: {threads} (auto)")
+            if wanted > threads:
+                print(f"note: capped at {AOMENC_MAX_THREADS} (libaom MAX_NUM_THREADS); "
+                      f"cpu_count // workers would be {wanted}")
     elif threads is None and has_threads:
         if not args.quiet:
             print("aomenc threads: controlled by --aomenc-args")
@@ -622,6 +668,7 @@ def run(args):
         bit_depth=depth,
         aomenc_args=aomenc_args,
         has_threads_arg=has_threads,
+        has_passes_arg=has_passes,
         threads=threads,
         max_retries=args.max_retries,
         workers=args.workers,
@@ -710,7 +757,21 @@ def run(args):
     return 0
 
 
+def _relax_console_encoding():
+    """Never let an unencodable character in tool output crash the run.
+
+    e.g. --check-env on a cp950 Windows console printing a version string
+    decoded with U+FFFD used to raise UnicodeEncodeError.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="replace")
+        except (AttributeError, ValueError, OSError):
+            pass
+
+
 def main(argv=None):
+    _relax_console_encoding()
     args = parse_args(argv)
     if args.check_env:
         return check_env(args)

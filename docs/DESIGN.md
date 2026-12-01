@@ -99,8 +99,11 @@ Y4M pipe（stdin，靠 magic 自動偵測）。仍有 build 吃 stdin 當機時�
 
 - worker 數由 `--workers` 指定，不猜測 CPU 數。
 - aomenc 預設可吃到所有核心；若使用者未指定 `--threads`，工具自動注入
-  `--threads=<cpu_count // workers>`，避免 `workers × threads` oversubscription。
-- 使用者若有指定（`--aomenc-arg --threads=N` 或 `--threads N`），一律尊重。
+  `--threads=<min(cpu_count // workers, 64)>`，避免 `workers × threads` oversubscription。
+  上限 64 是 libaom 的 `MAX_NUM_THREADS`（`av1/encoder/enc_enums.h`），超過會讓 aomenc
+  初始化直接失敗；夾值邏輯集中在 `util.auto_threads()`。
+- 使用者若有指定（`--aomenc-arg --threads=N` 或 `--threads N`），一律尊重；但超過 64 的
+  明確值會在啟動時 `ConfigError`（exit 2），不必等到每個 segment 各失敗一次。
 - **Job queue**：worker 以「atomic claim」方式從 manifest 取 segment（在鎖內同時標記
   running），杜絕兩個 worker 搶到同一 segment 的 race condition。
 
@@ -126,12 +129,21 @@ Y4M pipe（stdin，靠 magic 自動偵測）。仍有 build 吃 stdin 當機時�
   input signature（路徑、size、mtime_ns）、media 資訊、segment 計畫與邊界、
   aomenc args hash、worker/threads 設定、每個 segment 的狀態/IVF 檔名/size/SHA-256/
   exit code/錯誤/耗時/完成時間。
-- **編碼原子性**：aomenc 寫 `.part`，成功 exit 0 才 `os.replace` 為 `.ivf`；
-  因此「半成品被誤認成功」不可能發生。
-- **resume 驗證**：重跑時對每個 done segment 比對檔案存在 + size + SHA-256；
-  任何不符 → 重設 pending 並刪除該檔。`running`/`failed` 狀態 → 重設 pending。
+- **編碼原子性**：aomenc 寫 `.part`，成功 exit 0 **且** IVF frame 數正確才
+  `os.replace` 為 `.ivf`；因此「半成品被誤認成功」不可能發生。
+- **frame 數驗證**（`encode.ivf_frame_count()`）：exit code 0 不足以判定成功——aomenc 在
+  2-pass 的第二趟讀不到輸入時會回 0 並只留下 32 bytes 的 IVF 表頭。因此每個 segment
+  完成後解析 IVF 的 frame record 數（4-byte size + 8-byte timestamp + payload），必須等於
+  `seg.frames`，否則該 segment 判失敗（`.part` 不改名）。
+- **resume 驗證**：重跑時對每個 done segment 比對檔案存在 + size + SHA-256 **+ IVF frame 數**
+  （必須等於 manifest 裡該 segment 的 `frames`）；任何不符 → 重設 pending 並刪除該檔。
+  `running`/`failed` 狀態 → 重設 pending。
 - **失效判定**：input signature 或 args hash（含 aomenc args、threads、pix_fmt、
   strict、deinterlace、segment 邊界）任一改變 → 自動重啟（警告 + 清空 workdir）。
+- **升級相容性**：pass 數修正不改 args hash（未指定時仍是 `passes: 1`），所以舊 workdir 裡
+  「合法但以 aomenc build 預設 2 趟編出」的 segment 會被沿用——可解碼，只是碼率分配與新
+  編的段落不同；要整支一致就重跑時加 `--fresh`。真正壞掉的（0 幀）片段由上面的幀數複驗
+  抓出，只重編那幾段。
 - **失敗處理**：segment 失敗先 retry（`--max-retries`，預設 2），仍失敗則標記 failed、
   保存錯誤、終止時 exit non-zero，**已完成 segment 全部保留**；重新執行同一命令即續傳。
 
@@ -158,7 +170,9 @@ Y4M pipe（stdin，靠 magic 自動偵測）。仍有 build 吃 stdin 當機時�
 - **Frame 精確度**：`-ss` 放在 `-i` 前對 re-encode 輸出是 frame-accurate 的（ffmpeg
   會 seek 到最近的 keyframe 再往前 decode）。最終驗證會完整 decode 整個輸出並斷言
   精確 frame 數，因此任何會 mis-seek 的病態 container 都會讓驗證失敗，而不是默默
-  產出錯誤檔案。`--strict-seek`（decode-from-start）是更保守的選項。
+  產出錯誤檔案。`--strict-seek`（decode-from-start）是更保守的選項。另外每個 segment
+  在 `os.replace` 前就比對 IVF 幀數與計畫值（§2.6），失敗的取段會提早報出來（依
+  `--max-retries` 重試），而不是等到最後 mux + 驗證才發現。
 - **VFR**：presentation timestamps 會變動的輸入預設拒絕（exit 2）；
   `--allow-cfr-convert` 會以平均 frame rate 重新定時（duration 略變，frame 數不變）。
 - **Interlaced 輸入**：自動用 `yadif` 去交錯（會警告），不保留交錯模式。
@@ -194,10 +208,16 @@ Y4M pipe（stdin，靠 magic 自動偵測）。仍有 build 吃 stdin 當機時�
 | `--strict-seek` | frame 數精確 |
 | 30 segments × 8 workers 壓力 | 150/150 frame 精確，無 race |
 | open-GOP / 非 IDR keyframe（真實 m2ts，24fps 2207 frame） | 每 48 frame 邊界 frame-accurate，無重複/掉幀（keyframe+residual seek） |
-| `--check-env` / `--help` | 正常 |
+| `--check-env` / `--help` | 正常；`--check-env` 也支援相對路徑（與執行期同樣走 `which_or()`），且 cp950 console 不會因版本字串含非本字集字元而崩潰 |
 | 參數驗證（`-o`、3-pass、positional） | 明確拒絕（exit 2） |
 | aomenc-args quoting（含空格/等號/短參數） | 正確傳遞 |
 | 2-pass + 短參數（`-w/-h/-t/-b/-p`）+ `--webm` 剝除 | 288/288 frame |
+| 空 IVF 表頭（`AOMP_STUB_EMPTY_IVF=1`） | 全部 segment 判 failed、exit 1、不產出成品 |
+| IVF frame 計數（`encode.ivf_frame_count`） | record 步進 `12 + payload`、空表頭 0、非 IVF／截斷 -1 |
+| pass 數一律顯式（`AOMP_STUB_ARGV_LOG`） | 預設 cmd 含 `--passes=1`；使用者 `-p 2`（file）不重複附加、`--fpf` 每段獨立 |
+| pipe + `-p 2` | exit 2、訊息指向 `--aomenc-input file`，不建 workdir |
+| threads 上限 | 128 核 auto → 64；`--threads 128`／`--aomenc-args --threads=128`／負值 → exit 2 |
+| resume 複驗幀數（`test_reconcile_rejects_empty_segment`） | 「done 但 0 幀」的舊 segment 被判損壞，只重編那一段，成品 288/288 |
 | raw 輸入模式（`--aomenc-input raw` + `AOMP_STUB_NO_Y4M=1`） | 288/288 frame、AV1、audio 保留 |
 | y4m 嗅探（`--aomenc-input y4m`） | 288/288 frame |
 | file 輸入模式（`--aomenc-input file`） | 288/288 frame、暫存 .y4m 事後刪除 |
@@ -221,13 +241,24 @@ IVF concat → MKV 後 24fps 正確判讀、AAC 48kHz 完整保留、yuvj→yuv4
 | 模式 | 使用的 aomenc 選項 | ffmpeg 餵入格式 |
 |---|---|---|
 | `auto`（預設） | `--y4m`（僅當 build 支援；否則靠 magic 自動偵測）。Windows 上直接改走 file 模式（寫 `.y4m` 暫存檔），因為 good 模式吃 stdin 必當機 | `-f yuv4mpegpipe` |
-| Y4M pipe（`--aomenc-input y4m`） | `--y4m`（僅當 build 支援）、`--ivf`、`-o FILE`、`--threads=N`；無 flag 時靠 stdin 的 `YUV4MPEG2` magic 自動偵測 | `-f yuv4mpegpipe -` |
-| Raw pipe（`--aomenc-input raw`） | `--i420/--i422/--i444`、`--width`、`--height`、`--fps=N/D`、`[--input-bit-depth=D]`、`--ivf`、`-o FILE`、`--threads=N`（僅供極老/特殊 build，現代 build 一律自動偵測 Y4M） | `-f rawvideo -` |
-| File（`--aomenc-input file`） | `--y4m`（僅當 build 支援；否則靠副檔名偵測）、`--ivf`、`-o FILE`、`--threads=N` | 暫存 `.y4m` 檔（encode 後刪除） |
+| Y4M pipe（`--aomenc-input y4m`） | `--y4m`（僅當 build 支援）、`--ivf`、`-o FILE`、`--threads=N`、`--passes=N`；無 flag 時靠 stdin 的 `YUV4MPEG2` magic 自動偵測 | `-f yuv4mpegpipe -` |
+| Raw pipe（`--aomenc-input raw`） | `--i420/--i422/--i444`、`--width`、`--height`、`--fps=N/D`、`[--input-bit-depth=D]`、`--ivf`、`-o FILE`、`--threads=N`、`--passes=N`（僅供極老/特殊 build，現代 build 一律自動偵測 Y4M） | `-f rawvideo -` |
+| File（`--aomenc-input file`） | `--y4m`（僅當 build 支援；否則靠副檔名偵測）、`--ivf`、`-o FILE`、`--threads=N`、`--passes=N` | 暫存 `.y4m` 檔（encode 後刪除） |
 
 其餘使用者參數全部原樣透傳；短參數（`-w/-h/-t/-b/-p` 等）的值會被正確保留，
 `--webm` 自動剝除並警告。2-pass（`--passes=2`/`-p 2`）時工具會為每個 segment 注入
 獨立的 `--fpf=<seg>.fpf`，避免平行執行時 pass 統計檔互相碰撞。
+
+**Pass 數由 aomp 顯式控制**：使用者在 `--aomenc-args` 沒寫 `-p`/`--passes` 時，指令固定
+追加 `--passes=1`（或解析出的趟數）。原因是 aomenc 在 good-quality AV1 模式的預設趟數是
+**2**（只有 `--rt`/all-intra 會夾成 1，`--end-usage` 不影響），而 pipe 只能讀一次——第二趟
+會編 0 幀卻仍回 `rc=0`，只留下 32 bytes 的 IVF 表頭。因此：
+
+- `--aomenc-input y4m`／`raw`／Linux、macOS 的 `auto`（pipe）＋ `passes >= 2` → 啟動即
+  `ConfigError`（exit 2），訊息指向 `--aomenc-input file`；不自動降檔（會讓使用者沒預期
+  產生的 `.y4m` 暫存檔）。
+- 每個 segment 完成後仍驗證 IVF frame record 數（§2.6），作為對任何 aomenc 靜默失敗的
+  最後防線。
 
 **aomenc 輸出容器**：aomenc 只支援 **IVF**、**OBU**（raw AV1 bitstream）與 **WebM**
 三種容器，**沒有 MKV**。容器由 `--ivf`/`--obu`/`--webm` flag 決定；無 flag 時以輸出
@@ -267,7 +298,8 @@ positional token（但 `-w/-h/-t/-b/-p` 等短參數的值除外）。`--passes=
 ## 5. 已知限制
 
 - **2-pass**：`--passes=2` 支援，但每個 segment 各自跑 2-pass（位元率分配以 segment
-  為單位，與整片 2-pass 略有差異）；3-pass 不支援。
+  為單位，與整片 2-pass 略有差異）；且必須搭配 `--aomenc-input file`（pipe 無法被第二趟
+  重讀，見 §4）；3-pass 不支援。
 - 輸入含多個 video stream 時只編第一個，其餘 video 捨棄。
 - VFR 預設拒絕；`--allow-cfr-convert` 會將影片 re-time 為平均 frame rate
   （duration 略變，frame 數不變）。

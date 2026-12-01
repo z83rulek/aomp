@@ -18,11 +18,37 @@ Failure injection:
   set AOMP_STUB_FAIL=<substring> ; if the substring appears in the output file
   name, the stub consumes stdin and then exits non-zero (simulating a segment
   that died mid-encode and left a .part file behind).
+
+  set AOMP_STUB_EMPTY_IVF=<substring or 1> ; the stub consumes stdin, writes
+  only the 32-byte IVF file header and exits 0 (simulating real aomenc whose
+  pass 2 hit EOF on a one-shot pipe).
+
+Diagnostics:
+  set AOMP_STUB_ARGV_LOG=<path> ; every invocation appends its argv as one JSON
+  line, so tests can assert what aomp actually passed.
 """
 
+import json
 import os
 import subprocess
 import sys
+
+
+def empty_ivf_header(width=0, height=0):
+    """A 32-byte IVF file header with zero frame records (what aomenc leaves
+    behind after a pass that read no frames)."""
+    return (
+        b"DKIF"
+        + (0).to_bytes(2, "little")   # version
+        + (32).to_bytes(2, "little")  # header size
+        + b"AV01"
+        + width.to_bytes(2, "little")
+        + height.to_bytes(2, "little")
+        + (0).to_bytes(4, "little")   # timebase denominator
+        + (0).to_bytes(4, "little")   # timebase numerator
+        + (0).to_bytes(4, "little")   # frame count
+        + (0).to_bytes(4, "little")   # unused
+    )
 
 
 def main():
@@ -36,6 +62,14 @@ def main():
         else:
             print("  --y4m --ivf -o out.ivf -")
         return 0
+
+    argv_log = os.environ.get("AOMP_STUB_ARGV_LOG", "")
+    if argv_log:
+        try:
+            with open(argv_log, "a", encoding="utf-8") as f:
+                f.write(json.dumps(argv) + "\n")
+        except OSError:
+            pass
 
     out = None
     src = None
@@ -93,6 +127,21 @@ def main():
         print(f"stub aomenc: injected failure for {out} "
               f"(consumed {len(data)} bytes)", file=sys.stderr)
         return 3
+
+    empty_pattern = os.environ.get("AOMP_STUB_EMPTY_IVF", "")
+    if empty_pattern and (empty_pattern == "1"
+                          or empty_pattern in os.path.basename(out)):
+        if src == "-":
+            data = sys.stdin.buffer.read()
+        else:
+            data = open(src, "rb").read()
+        w = int(width) if (width or "").isdigit() else 0
+        h = int(height) if (height or "").isdigit() else 0
+        with open(out, "wb") as f:
+            f.write(empty_ivf_header(w, h))
+        print(f"stub aomenc: wrote empty IVF for {out} "
+              f"(consumed {len(data)} bytes)", file=sys.stderr)
+        return 0
 
     if explicit_y4m:
         mode = "y4m"

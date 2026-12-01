@@ -125,6 +125,19 @@ def manifest_of(workdir):
         return json.load(f)
 
 
+def read_argv_log(path):
+    """Argv lines recorded by the stub (AOMP_STUB_ARGV_LOG)."""
+    if not os.path.exists(path):
+        return []
+    argvs = []
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if line:
+                argvs.append(json.loads(line))
+    return argvs
+
+
 def test_basic_flow(tmp):
     inp = os.path.join(tmp, "in.mkv")
     make_input(inp)
@@ -256,6 +269,9 @@ def test_check_env(tmp):
     r = aomp(["--check-env", "--ffmpeg", FFMPEG, "--ffprobe", FFPROBE, "--aomenc", STUB])
     check("check_env_rc", r.returncode == 0, r.stderr)
     check("check_env_reports_aomenc", "[ok] aomenc" in r.stdout, r.stdout)
+    rel = os.path.relpath(STUB, ROOT)
+    r = aomp(["--check-env", "--ffmpeg", FFMPEG, "--ffprobe", FFPROBE, "--aomenc", rel])
+    check("check_env_relative_path", r.returncode == 0, f"{rel}\n{r.stdout}{r.stderr}")
 
 
 def test_help(tmp):
@@ -277,12 +293,15 @@ def test_args_validation(tmp):
 
 
 def test_twopass_shortopts(tmp):
-    """2-pass plus short options (-b/-p/-t/-w/-h) must be accepted and work."""
+    """2-pass plus short options (-b/-p/-t/-w/-h) must be accepted and work.
+
+    2-pass needs re-readable input, so this uses --aomenc-input file explicitly
+    (the platform default is a pipe on Linux)."""
     inp = os.path.join(tmp, "in13.mkv")
     make_input(inp)
     out = os.path.join(tmp, "out13.mkv")
     r = aomp(["--ffmpeg", FFMPEG, "--ffprobe", FFPROBE, "--aomenc", STUB,
-              "-o", out, "--segment-frames", "96",
+              "-o", out, "--segment-frames", "96", "--aomenc-input", "file",
               "--aomenc-args",
               "-w 320 -h 180 -t 2 -b 8 -p 2 --cpu-used=8 --end-usage=q --cq-level=40 "
               "--lag-in-frames=32 --enable-fwd-kf=1 --quant-b-adapt=1 "
@@ -294,6 +313,195 @@ def test_twopass_shortopts(tmp):
     if r.returncode == 0:
         frames = probe(out).splitlines()
         check("twopass_frames", "nb_read_frames=288" in "\n".join(frames),
+              "\n".join(frames))
+
+
+def ivf_write(path, payloads):
+    with open(path, "wb") as f:
+        f.write(b"DKIF" + (0).to_bytes(2, "little") + (32).to_bytes(2, "little")
+                + b"AV01" + (320).to_bytes(2, "little") + (180).to_bytes(2, "little")
+                + (0).to_bytes(16, "little"))
+        for i, p in enumerate(payloads):
+            f.write(len(p).to_bytes(4, "little"))
+            f.write((i * 1000).to_bytes(8, "little"))
+            f.write(p)
+
+
+def test_ivf_frame_count_unit(tmp):
+    """ivf_frame_count must count records (4-byte size + 8-byte timestamp +
+    payload) and never trust the byte size: an aomenc pass that read no frames
+    leaves only the 32-byte header."""
+    from aomp.encode import ivf_frame_count
+
+    p = os.path.join(tmp, "unit.ivf")
+    ivf_write(p, [b"\x12" * 10, b"\x34" * 7, b"\x56" * 3])
+    check("ivf_count_records", ivf_frame_count(p) == 3, str(ivf_frame_count(p)))
+    ivf_write(p, [])
+    check("ivf_count_empty_header", ivf_frame_count(p) == 0, str(ivf_frame_count(p)))
+    with open(p, "r+b") as f:
+        f.seek(0)
+        f.write(b"JUNK")
+    check("ivf_count_non_ivf", ivf_frame_count(p) == -1, str(ivf_frame_count(p)))
+    with open(p, "wb") as f:
+        f.write(b"DKIF")
+    check("ivf_count_truncated", ivf_frame_count(p) == -1, str(ivf_frame_count(p)))
+
+
+def test_empty_ivf_segment_fails(tmp):
+    """aomenc exiting 0 with only a 32-byte IVF header must fail the segment
+    instead of delivering an undecodable output."""
+    inp = os.path.join(tmp, "in16.mkv")
+    make_input(inp)
+    out = os.path.join(tmp, "out16.mkv")
+    r = aomp(["--ffmpeg", FFMPEG, "--ffprobe", FFPROBE, "--aomenc", STUB,
+              "-o", out, "--workers", "1", "--segment-frames", "96",
+              "--max-retries", "0", "--keep-temp", inp],
+             extra_env={"AOMP_STUB_EMPTY_IVF": "1"})
+    check("empty_ivf_rc", r.returncode == 1, f"rc={r.returncode}")
+    check("empty_ivf_msg", "0 frame(s), expected 96" in r.stderr, r.stderr[-600:])
+    work = os.path.splitext(out)[0] + ".work"
+    m = manifest_of(work)
+    statuses = {s["index"]: s["status"] for s in m["segments"]}
+    check("empty_ivf_all_failed", all(v == "failed" for v in statuses.values()),
+          str(statuses))
+    leftover = [f for f in os.listdir(os.path.join(work, "segments"))
+                if f.endswith(".ivf")]
+    check("empty_ivf_no_segment_delivered", leftover == [], str(leftover))
+    check("empty_ivf_no_output", not os.path.exists(out))
+
+
+def test_pass_count_always_explicit(tmp):
+    """The aomenc pass count must always be stated (aomenc's own default is 2,
+    which silently produces an empty segment on a one-shot pipe), and an
+    explicit user -p/--passes must win without duplicating the option."""
+    inp = os.path.join(tmp, "in17.mkv")
+    make_input(inp)
+    out = os.path.join(tmp, "out17.mkv")
+    log = os.path.join(tmp, "argv17.log")
+
+    r = aomp(["--ffmpeg", FFMPEG, "--ffprobe", FFPROBE, "--aomenc", STUB,
+              "-o", out, "--segment-frames", "288", inp],
+             extra_env={"AOMP_STUB_ARGV_LOG": log})
+    check("pass_default_rc", r.returncode == 0, r.stderr[-1000:])
+    argvs = read_argv_log(log)
+    check("pass_default_counted", bool(argvs), "no stub invocations logged")
+    check("pass_default_explicit_1",
+          argvs and all(a.count("--passes=1") == 1 and not any(
+              t in ("-p", "--passes") for t in a) for a in argvs),
+          str(argvs[:2]))
+
+    out2 = os.path.join(tmp, "out17b.mkv")
+    log2 = os.path.join(tmp, "argv17b.log")
+    r = aomp(["--ffmpeg", FFMPEG, "--ffprobe", FFPROBE, "--aomenc", STUB,
+              "-o", out2, "--segment-frames", "96", "--aomenc-input", "file",
+              "--aomenc-args", "-p 2", inp],
+             extra_env={"AOMP_STUB_ARGV_LOG": log2})
+    check("pass_user_rc", r.returncode == 0, r.stderr[-1000:])
+    argvs = read_argv_log(log2)
+    check("pass_user_not_duplicated",
+          argvs and all(a.count("-p") == 1 and not any(
+              t.startswith("--passes=") for t in a) for a in argvs),
+          str(argvs[:2]))
+    check("pass_user_fpf_per_segment",
+          argvs and all(any(t.startswith("--fpf=") for t in a) for a in argvs),
+          str(argvs[:2]))
+    fpfs = [t for a in argvs for t in a if t.startswith("--fpf=")]
+    check("pass_user_segments_distinct_fpf",
+          len(argvs) >= 2 and len(set(fpfs)) == len(fpfs), str(fpfs))
+
+
+def test_pipe_twopass_rejected(tmp):
+    """2-pass over a one-shot pipe is invalid; fail fast (exit 2) and point at
+    --aomenc-input file instead of encoding empty segments."""
+    inp = os.path.join(tmp, "in18.mkv")
+    make_input(inp)
+    out = os.path.join(tmp, "out18.mkv")
+    r = aomp(["--ffmpeg", FFMPEG, "--ffprobe", FFPROBE, "--aomenc", STUB,
+              "-o", out, "--segment-frames", "96", "--aomenc-input", "y4m",
+              "--aomenc-args", "-p 2", inp])
+    check("pipe_twopass_rc", r.returncode == 2, f"rc={r.returncode}")
+    check("pipe_twopass_msg", "--aomenc-input file" in r.stderr, r.stderr[-600:])
+    check("pipe_twopass_no_workdir", not os.path.exists(os.path.splitext(out)[0] + ".work"))
+
+
+def test_thread_limits(tmp):
+    """Auto threads must be clamped to libaom's MAX_NUM_THREADS, and an explicit
+    over-limit value must fail at startup (exit 2), not once per segment."""
+    from aomp.util import AOMENC_MAX_THREADS, auto_threads
+
+    check("aomenc_max_threads", AOMENC_MAX_THREADS == 64, str(AOMENC_MAX_THREADS))
+    check("auto_threads_128c_1w", auto_threads(128, 1) == 64, str(auto_threads(128, 1)))
+    check("auto_threads_128c_2w", auto_threads(128, 2) == 64, str(auto_threads(128, 2)))
+    check("auto_threads_128c_8w", auto_threads(128, 8) == 16, str(auto_threads(128, 8)))
+    check("auto_threads_small", auto_threads(8, 1) == 8, str(auto_threads(8, 1)))
+    check("auto_threads_min_one", auto_threads(1, 4) == 1, str(auto_threads(1, 4)))
+    check("auto_threads_none", auto_threads(None, 1) == 1, str(auto_threads(None, 1)))
+
+    inp = os.path.join(tmp, "in19.mkv")
+    make_input(inp)
+    out = os.path.join(tmp, "out19.mkv")
+    r = aomp(["--ffmpeg", FFMPEG, "--ffprobe", FFPROBE, "--aomenc", STUB,
+              "-o", out, "--threads", "128", inp])
+    check("threads_128_rejected", r.returncode == 2, f"rc={r.returncode} {r.stderr[-300:]}")
+    check("threads_128_msg", "MAX_NUM_THREADS" in r.stderr, r.stderr[-300:])
+    r = aomp(["--ffmpeg", FFMPEG, "--ffprobe", FFPROBE, "--aomenc", STUB,
+              "-o", out, "--aomenc-args", "--threads=128", inp])
+    check("args_threads_128_rejected", r.returncode == 2,
+          f"rc={r.returncode} {r.stderr[-300:]}")
+    r = aomp(["--ffmpeg", FFMPEG, "--ffprobe", FFPROBE, "--aomenc", STUB,
+              "-o", out, "--threads", "-1", inp])
+    check("threads_negative_rejected", r.returncode == 2, f"rc={r.returncode}")
+
+    log = os.path.join(tmp, "argv19.log")
+    r = aomp(["--ffmpeg", FFMPEG, "--ffprobe", FFPROBE, "--aomenc", STUB,
+              "-o", out, "--segment-frames", "288", inp],
+             extra_env={"AOMP_STUB_ARGV_LOG": log})
+    check("auto_threads_rc", r.returncode == 0, r.stderr[-1000:])
+    argvs = read_argv_log(log)
+    vals = [int(t.split("=", 1)[1]) for a in argvs for t in a if t.startswith("--threads=")]
+    check("auto_threads_within_limit",
+          bool(vals) and all(1 <= v <= 64 for v in vals), str(vals))
+
+
+def test_reconcile_rejects_empty_segment(tmp):
+    """A 'done' segment whose IVF holds no frames (e.g. left behind by an old
+    aomenc 2-pass-on-pipe run) must be re-encoded on resume, never reused."""
+    sys.path.insert(0, os.path.join(ROOT, "tests"))
+    import stub_aomenc
+    from aomp.util import sha256_file
+
+    inp = os.path.join(tmp, "in20.mkv")
+    make_input(inp)
+    out = os.path.join(tmp, "out20.mkv")
+    base = ["--ffmpeg", FFMPEG, "--ffprobe", FFPROBE, "--aomenc", STUB,
+            "-o", out, "--workers", "1", "--segment-frames", "96",
+            "--keep-temp", inp]
+    r = aomp(base)
+    check("reconcile_run1_rc", r.returncode == 0, r.stderr[-1000:])
+    work = os.path.splitext(out)[0] + ".work"
+    m1 = manifest_of(work)
+    m1m = ivf_mtimes(work, m1)
+    seg = m1["segments"][1]
+    p = os.path.join(work, "segments", seg["ivf"])
+    with open(p, "wb") as f:
+        f.write(stub_aomenc.empty_ivf_header(320, 180))
+    seg["size"] = os.path.getsize(p)
+    seg["sha256"] = sha256_file(p)
+    with open(os.path.join(work, "manifest.json"), "w", encoding="utf-8") as f:
+        json.dump(m1, f)
+
+    r2 = aomp(base)
+    check("reconcile_run2_rc", r2.returncode == 0, r2.stderr[-1000:])
+    check("reconcile_warns", "re-encode" in r2.stdout + r2.stderr,
+          (r2.stdout + r2.stderr)[-400:])
+    m2 = manifest_of(work)
+    m2m = ivf_mtimes(work, m2)
+    reencoded = [i for i in m1m if m2m.get(i) is not None
+                 and (m1m[i] is None or abs(m2m[i] - m1m[i]) > 0.01)]
+    check("reconcile_only_empty_reencoded", reencoded == [1], str(reencoded))
+    if r2.returncode == 0:
+        frames = probe(out).splitlines()
+        check("reconcile_frames", "nb_read_frames=288" in "\n".join(frames),
               "\n".join(frames))
 
 
@@ -592,6 +800,9 @@ def main():
         test_forced_y4m_sniffing, test_twopass_shortopts, test_file_input_mode,
         test_auto_input_platform_default, test_seek_command_construction, test_bluray_pcm_to_opus,
         test_audio_args_bitrate, test_audio_bitrate_option,
+        test_ivf_frame_count_unit, test_empty_ivf_segment_fails,
+        test_pass_count_always_explicit, test_pipe_twopass_rejected,
+        test_thread_limits, test_reconcile_rejects_empty_segment,
     ]
     t0 = time.time()
     for t in tests:

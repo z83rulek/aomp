@@ -39,6 +39,38 @@ def _seek_key(cfg, start_time):
     return best
 
 
+def ivf_frame_count(path):
+    """Count frame records in an IVF file; -1 if the file is not IVF.
+
+    IVF layout: a 32-byte file header ('DKIF'), then per frame a 4-byte
+    little-endian payload size, an 8-byte timestamp and the payload. aomenc
+    happily exits 0 after writing just the 32-byte header (e.g. pass 2 of a
+    one-shot pipe), so byte size alone proves nothing.
+    """
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        return -1
+    if size < 32:
+        return -1
+    n = 0
+    offset = 32
+    with open(path, "rb") as f:
+        if f.read(4) != b"DKIF":
+            return -1
+        while offset + 12 <= size:
+            f.seek(offset)
+            raw = f.read(4)
+            if len(raw) < 4:
+                break
+            payload = int.from_bytes(raw, "little")
+            if payload == 0:  # trailing zero-size record
+                break
+            n += 1
+            offset += 12 + payload
+    return n
+
+
 def build_ffmpeg_cmd(cfg, seg):
     cmd = [cfg.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin"]
     if cfg.strict:
@@ -94,6 +126,12 @@ def build_aomenc_cmd(cfg, out, idx):
             cmd.append(f"--input-bit-depth={cfg.bit_depth}")
         src = "-"
     cmd += ["--ivf", "-o", out]
+    # aomenc's own default is 2 passes in good-quality AV1 mode, while a
+    # one-shot pipe cannot be re-read for pass 2 (pass 2 then encodes 0 frames
+    # and aomenc still exits 0). Always state the pass count so behaviour never
+    # depends on the build default; an explicit user -p/--passes wins.
+    if not getattr(cfg, "has_passes_arg", False):
+        cmd.append(f"--passes={getattr(cfg, 'passes', 1)}")
     if getattr(cfg, "passes", 1) >= 2:
         cmd.append(f"--fpf={os.path.join(cfg.segments_dir, f'seg_{idx:06d}.fpf')}")
     cmd += cfg.aomenc_args
@@ -147,6 +185,19 @@ def encode_segment(cfg, seg, idx):
         return False, err, 0, time.time() - t0, None, rc2
     if not os.path.exists(tmp) or os.path.getsize(tmp) == 0:
         return False, "aomenc produced no output", 0, time.time() - t0, None, rc2
+    got = ivf_frame_count(tmp)
+    if got < 0:
+        return False, (f"aomenc output is not a readable IVF file "
+                       f"({os.path.getsize(tmp)} bytes)\n"
+                       f"--- aomenc log ---\n{tail(log_ao)}"), 0, time.time() - t0, None, rc2
+    if got != seg.frames:
+        err = (
+            f"aomenc wrote {got} frame(s), expected {seg.frames}"
+            + (" (empty IVF: a 2-pass run cannot re-read a one-shot pipe)"
+               if got == 0 and getattr(cfg, "passes", 1) > 1 else "")
+            + f"\n--- aomenc log ---\n{tail(log_ao)}"
+        )
+        return False, err, 0, time.time() - t0, None, rc2
     os.replace(tmp, final)
     if os.path.exists(inp):
         os.remove(inp)

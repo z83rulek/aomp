@@ -107,7 +107,7 @@ aomp [options] INPUT
 | `-a, --aomenc-arg ARG` | 單一逐字 aomenc 參數（可重複） |
 | `--container mkv\|webm` | 輸出容器（預設 mkv；輸出檔名為 `.webm` 時自動用 webm） |
 | `--audio-bitrate N` | 非 Opus 音訊轉為 Opus 時的位元率（kbps；預設依頻道數自動） |
-| `--threads N` | 每個 worker 的 aomenc threads（預設 `cpu_count // workers`） |
+| `--threads N` | 每個 worker 的 aomenc threads（預設 `cpu_count // workers`，上限 64 = libaom `MAX_NUM_THREADS`） |
 | `--aomenc-input auto\|y4m\|raw\|file` | 餵給 aomenc 的輸入方式（預設 auto；見「aomenc 輸入模式」） |
 | `--strict-seek` | 每個 segment 從頭 decode（較慢，最大 seek 精確度） |
 | `--keep-temp` | 成功後保留工作目錄 |
@@ -148,7 +148,12 @@ aomp [options] INPUT
 > DESIGN §4。
 
 2-pass：`--passes=2`（或 `-p 2`）可用，每個 segment 各自執行一次 2-pass，aomp 會
-自動注入獨立的 `--fpf` 避免平行碰撞。
+自動注入獨立的 `--fpf` 避免平行碰撞。**2-pass 需要可重讀的輸入**，因此必須搭配
+`--aomenc-input file`（Windows 的 `auto` 本來就是 file 模式）；在 pipe 模式（Linux/macOS
+的 `auto`、`y4m`、`raw`）下寫 `-p 2` 會在啟動時被拒絕（exit 2），不會先編出空 segment 才失敗。
+
+aomp 一律顯式傳遞 pass 數（未指定時 `--passes=1`）：aomenc 在 good-quality 模式下
+**預設是 2 趟**，而管線無法被第二趟重讀，會靜默產出 0 幀的片段。
 
 ### 音訊處理
 
@@ -161,9 +166,11 @@ stream copy，不做轉換。轉換位元率預設為 `max(64, 最大頻道數 �
 
 ### Threads / oversubscription
 
-`aomp` 預設使用 `aomenc --threads=<cpu_count // workers>`，避免
-`workers × threads` 造成 CPU oversubscription。如果你的 `--aomenc-args`
-已經含 `--threads`，則以你的值為準。也可以用 `--threads N` 明確指定。
+`aomp` 預設使用 `aomenc --threads=<cpu_count // workers>`（上限 **64**，即 libaom 的
+`MAX_NUM_THREADS`），避免 `workers × threads` 造成 CPU oversubscription。如果你的
+`--aomenc-args` 已經含 `--threads`，則以你的值為準。也可以用 `--threads N` 明確指定；
+明確指定超過 64 的值（不論 `--threads` 或 `--aomenc-args --threads=`）會在啟動時被
+拒絕（exit 2），而不是每個 segment 各失敗一次。
 
 ### aomenc 輸入模式
 
@@ -203,7 +210,9 @@ aomp input.mkv -o output.mkv --workers 8 --segment-duration 60 \
 aomp --check-env
 
 # 2-pass、good 模式（對應你平常的 aomenc 用法；--webm 會被自動處理）
+# 2-pass 需要可重讀輸入 → 一定要 --aomenc-input file（Windows 的 auto 已預設 file）
 aomp input.y4m -o output.mkv --workers 4 --segment-duration 60 \
+  --aomenc-input file \
   --aomenc-args "--cpu-used=8 -t 8 --end-usage=q --cq-level=40 -b 10 -p 2 \
                 --kf-max-dist=48 --enable-fwd-kf=1 --lag-in-frames=35 \
                 --frame-boost=1 --arnr-maxframes=15 --quant-b-adapt=1 \
@@ -219,8 +228,9 @@ aomp input.y4m -o output.mkv --workers 4 --segment-duration 60 \
 ### Resume 語意
 
 每次執行都會寫入 `<output>.work/manifest.json`。之後以相同的輸入與設定重新執行時，
-IVF 檔案存在**且**符合記錄的 size + SHA-256 的 segment 會被略過。編碼輸出先寫成
-`seg_XXXXXX.ivf.part`，只有在正常結束後才改名，因此崩潰留下的半成品絕不會被誤認為完成。
+IVF 檔案存在**且**符合記錄的 size + SHA-256 + 幀數的 segment 會被略過。編碼輸出先寫成
+`seg_XXXXXX.ivf.part`，只有在正常結束（且實際幀數正確）後才改名，因此崩潰或靜默失敗
+留下的半成品絕不會被誤認為完成。
 失敗時 aomp 以 non-zero exit code 結束、保留工作目錄、列出失敗的 segment —
 重新執行同一命令即可只完成剩下的工作。
 
@@ -310,7 +320,9 @@ python3 tests/run_tests.py
 涵蓋的情境：基本流程（video+audio+subs+chapters+metadata）、workers=1、
 多 segment、resume（只重編缺失的 segment）、segment 失敗後 resume、keep-temp、
 `--check-env`、`--help`、參數驗證、輸入變更失效、VFR 拒絕/轉換、SAR 保留、
-aomenc-arg quoting 透傳、Blu-ray PCM 音訊轉 Opus。
+aomenc-arg quoting 透傳、Blu-ray PCM 音訊轉 Opus、空 IVF 表頭必須判失敗
+（`AOMP_STUB_EMPTY_IVF=1`）、pass 數一律顯式傳遞、pipe + 2-pass 拒絕、
+threads 上限（auto 夾到 64、超限 exit 2）。
 
 要對真實 aomenc 測試，在任何命令中把 `--aomenc` 指向 `/usr/bin/aomenc` 即可。
 
@@ -319,7 +331,8 @@ aomenc-arg quoting 透傳、Blu-ray PCM 音訊轉 Opus。
 ## 已知限制
 
 - **Multi-pass**：`--passes=2` 支援（每個 segment 獨立 2-pass，位元率分配以 segment
-  為單位）；3-pass（`--passes=3`）不支援。
+  為單位），且必須搭配 `--aomenc-input file`（pipe 無法被第二趟重讀）；3-pass
+  （`--passes=3`）不支援。
 - **多個 video stream**：只編第一個，其餘 video 軌會被捨棄。
 - **VFR 輸入**除非使用 `--allow-cfr-convert`，否則拒絕；轉換會以平均 frame rate
   重新定時（duration 略變，frame 數不變）。
